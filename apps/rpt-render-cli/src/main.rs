@@ -117,6 +117,8 @@ compile_error!(
 
 mod applog;
 mod datasource;
+#[cfg(feature = "db")]
+mod links;
 mod error;
 mod locale;
 mod output;
@@ -171,6 +173,15 @@ SELECTION:
                            formula, e.g. --selection '{Orders.Year} = 2024 and {Orders.Qty} <> 0'. It is
                            ANDed with the selection the report stores, if any. With --db, the part that
                            translates to SQL is pushed into the WHERE; the rest is applied per row.
+
+LINKS (reports that store no table links; see also --links-check):
+        --link <A.col=B.col[:left|right|full]>
+                           explicit table link (repeatable) for reports that store none. Wins over
+                           inference. A table the report leaves unlinked is otherwise linked by the
+                           primary key it shares with an already-linked table; more than one way fails
+                           and names the --link flags that settle it.
+        --no-auto-link     never infer links (also RPT_AUTO_LINK=0): unlinked tables are cross-joined
+        --links-check      print the links in use (explicit + inferred) and exit
 
 PARAMETERS:
     -p, --param Name=Value report parameter (see `rpt inputs <file>`). Repeatable; repeat the same
@@ -458,6 +469,12 @@ struct Cli {
     paper: Option<rpt_reader::model::PaperSize>,
     /// `--selection <formula>`: an extra record-selection formula, ANDed with the report's own.
     selection: Option<String>,
+    /// `--link A.col=B.col[:left]` (repeatable): explicit table links; they win over inference.
+    links: Vec<String>,
+    /// `--no-auto-link` (or `RPT_AUTO_LINK=0`): never infer links for tables the report leaves unlinked.
+    no_auto_link: bool,
+    /// `--links-check`: print the links that would be used (explicit + inferred) and exit.
+    links_check: bool,
     output: Option<String>,
     level: Level,
 
@@ -684,6 +701,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Cli>, String>
     let mut locale: Option<String> = None;
     let mut paper: Option<rpt_reader::model::PaperSize> = None;
     let mut selection: Option<String> = None;
+    let mut links: Vec<String> = Vec::new();
+    let mut no_auto_link = false;
+    let mut links_check = false;
     let mut output: Option<String> = None;
     let mut verbose = false;
     let mut quiet = false;
@@ -723,6 +743,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Cli>, String>
             "--locale" => locale = Some(take("--locale")?),
             "--paper" => paper = Some(parse_paper(&take("--paper")?)?),
             "--selection" => selection = Some(check_selection(&take("--selection")?)?),
+            "--link" => links.push(take("--link")?),
+            "--no-auto-link" => no_auto_link = true,
+            "--links-check" => links_check = true,
             "--system-fonts" => system_fonts = true,
             "--pdfa" => pdfa = Some(parse_pdfa(&take("--pdfa")?)?),
             "--pdfua" => pdfua = true,
@@ -803,6 +826,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Cli>, String>
         locale,
         paper,
         selection,
+        links,
+        no_auto_link,
+        links_check,
         output,
         level,
         list_sources,
@@ -834,6 +860,20 @@ fn run(cli: &Cli, log: &Log) -> Result<(), RenderError> {
     } else {
         rpt.report()
     };
+
+    // Tables the report leaves unlinked: explicit `--link`s, then inference (fails on ambiguity).
+    #[cfg(feature = "db")]
+    let linked_report;
+    #[cfg(feature = "db")]
+    let report = if cli.links_check || matches!(cli.mode, DataMode::Db) {
+        linked_report = links::with_links(report, cli, log)?;
+        &linked_report
+    } else {
+        report
+    };
+    if cli.links_check {
+        return Ok(());
+    }
 
     // An unrecognized record becomes a default rather than an error, so an incomplete decode would
     // otherwise render as a confident-looking page with content silently missing.

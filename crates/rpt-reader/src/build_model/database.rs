@@ -89,9 +89,24 @@ pub(super) fn build_database(qe: &RecordStream) -> Database {
             .filter(|c| c.rtype == ft::QE_COMMAND_PARAMETER.rtype)
             .filter_map(|c| build_command_param(c, logical))
             .collect();
+        // The primary-key index: its column ids resolve against the fields just indexed.
+        let mut primary_key: Vec<String> = Vec::new();
+        for ix in n.children.iter().filter(|c| c.rtype == ft::QE_INDEX.rtype) {
+            let irow = row_of(ix, logical, &ft::QE_INDEX);
+            if irow.u("is_primary_key") != 1 {
+                continue;
+            }
+            for f in irow.seq("fields") {
+                if let Some((_, fd)) = field_index.get(&(f.u("field_id") as i32)) {
+                    primary_key.push(fd.name.clone());
+                }
+            }
+            break;
+        }
         table_list.push((
             row.u("table_id"),
             Table {
+                primary_key,
                 alias,
                 class_name,
                 connection: connection.clone(),

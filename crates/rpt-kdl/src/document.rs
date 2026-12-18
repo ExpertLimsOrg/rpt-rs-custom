@@ -257,6 +257,7 @@ fn table_node(t: &Table) -> Node {
         data_fields,
         command_text,
         parameters,
+        ..
     } = t;
     let mut n = Node::new("table")
         .arg(name.as_str())

@@ -33,6 +33,10 @@ pub struct Table {
     /// The command's bind parameters (SDK `ICommandTable.Parameters` / the stored-procedure
     /// parameters a command/stored-proc table declares). Empty for a plain database table.
     pub parameters: Vec<CommandParameter>,
+    /// Column names of the table's primary-key index, as the provider reported it (empty when the
+    /// provider reported none). Read-side only: it is not part of the serialized model.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing))]
+    pub primary_key: Vec<String>,
 }
 
 /// A SQL-command / stored-procedure bind parameter declared on a [`Table`] (SDK: a

@@ -35,6 +35,8 @@ pub use used_fields::{prune_database, used_database_fields};
 /// [`push_down_selection_with_params`] without depending on `rpt-formula` directly.
 pub use rpt_formula::eval::Value;
 
+pub mod autolink;
+
 use rpt_model::{Database, FieldValueType, Report, Table, TableJoinKind, TableLinkOperator};
 use sea_query::{
     Alias, Asterisk, BinOper, Condition, Expr, JoinType, MysqlQueryBuilder, PostgresQueryBuilder,
