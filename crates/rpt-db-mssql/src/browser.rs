@@ -74,7 +74,7 @@ pub(crate) fn resolve_tcp_port(host: &str, instance: &str) -> Result<u16, String
         .map_err(|e| format!("UDP timeout for SQL Browser: {e}"))?;
     let req = ucast_instance_request(instance);
     let sent = socket
-        .send_to(&req, (host.as_str(), BROWSER_PORT))
+        .send_to(&req, (&host[..], BROWSER_PORT))
         .map_err(|e| format!("SQL Browser UDP send to {host}:{BROWSER_PORT}: {e}"))?;
     let _ = sent;
     let mut buf = [0u8; 4096];

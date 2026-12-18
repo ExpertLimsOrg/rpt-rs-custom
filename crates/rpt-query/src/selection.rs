@@ -144,9 +144,19 @@ fn translate(
                 None
             }
         }
+        // `Not {boolField}`: Crystal treats a null boolean as false, so `Not` of it is true.
+        NodeKind::Unary { op, expr } if *op == op::NOT && field_sql(expr, lookup).is_some() => {
+            let f = field_sql(expr, lookup)?;
+            Some(format!("COALESCE({f}, {f_false}) = {f_false}", f_false = sql_bool(false, dialect)))
+        }
         NodeKind::Unary { op, expr } if *op == op::NOT => {
             let x = translate(expr, lookup, params, dialect)?;
             Some(format!("(NOT {x})"))
+        }
+        // Bare `{boolField}` as a condition.
+        NodeKind::Reference { kind: RefKind::Field, .. } => {
+            let f = field_sql(node, lookup)?;
+            Some(format!("COALESCE({f}, {0}) = {1}", sql_bool(false, dialect), sql_bool(true, dialect)))
         }
         // `IsNull({f})` — the only translatable call form.
         NodeKind::Call { name, args } if name.eq_ignore_ascii_case("isnull") && args.len() == 1 => {

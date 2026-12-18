@@ -16,7 +16,7 @@ use rpt_query::{build_query_for_report, build_query_full, Dialect, QueryColumn, 
 use std::future::Future;
 use tokio::net::TcpStream;
 use tokio_util::compat::TokioAsyncReadCompatExt;
-use tiberius::{AuthMethod, Client, Config};
+use tiberius::{AuthMethod, Client, Config, EncryptionLevel};
 use percent_encoding::percent_decode_str;
 use url::Url;
 
@@ -68,6 +68,8 @@ struct ParsedUrl {
     user: String,
     password: String,
     trust_server_certificate: bool,
+    /// `encrypt=false|off` → login-only TLS, `encrypt=disabled|notsupported` → no TLS (old servers).
+    encryption: Option<EncryptionLevel>,
 }
 
 fn parse_mssql_url(raw: &str) -> Result<ParsedUrl, String> {
@@ -100,11 +102,19 @@ fn parse_mssql_url(raw: &str) -> Result<ParsedUrl, String> {
         .unwrap_or_default();
     let mut trust_server_certificate = false;
     let mut instance: Option<String> = None;
+    let mut encryption: Option<EncryptionLevel> = None;
     for (k, v) in u.query_pairs() {
         if k.eq_ignore_ascii_case("trustservercertificate")
             || k.eq_ignore_ascii_case("trust_server_certificate")
         {
             trust_server_certificate = matches!(v.as_ref(), "true" | "True" | "1" | "yes" | "on");
+        } else if k.eq_ignore_ascii_case("encrypt") {
+            encryption = match v.to_ascii_lowercase().as_str() {
+                "false" | "no" | "0" | "off" => Some(EncryptionLevel::Off),
+                "disabled" | "notsupported" | "none" => Some(EncryptionLevel::NotSupported),
+                "true" | "yes" | "1" | "on" | "required" => Some(EncryptionLevel::Required),
+                _ => None,
+            };
         } else if k.eq_ignore_ascii_case("instance") {
             instance = Some(v.into_owned());
         }
@@ -132,6 +142,7 @@ fn parse_mssql_url(raw: &str) -> Result<ParsedUrl, String> {
         user,
         password,
         trust_server_certificate,
+        encryption,
     })
 }
 
@@ -152,6 +163,9 @@ fn make_config(parsed: &ParsedUrl) -> Config {
     c.authentication(AuthMethod::sql_server(&parsed.user, &parsed.password));
     if parsed.trust_server_certificate {
         c.trust_cert();
+    }
+    if let Some(level) = parsed.encryption {
+        c.encryption(level);
     }
     c
 }
