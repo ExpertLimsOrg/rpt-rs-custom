@@ -331,7 +331,19 @@ pub(crate) fn attach(
                 .map(|rec| {
                     let param = meta
                         .and_then(|m| m.index_names.get(&rec.param_index))
-                        .cloned();
+                        .cloned()
+                        // Some files carry no index→name table. The link parameter is then named by
+                        // convention `Pm-<main field>`, and the `0x0076` bindings are keyed by that
+                        // name — so a binding of that name identifies the parameter.
+                        .or_else(|| {
+                            let conventional = format!("Pm-{}", rec.main_field);
+                            meta.and_then(|m| {
+                                m.bindings
+                                    .keys()
+                                    .find(|k| k.eq_ignore_ascii_case(&conventional))
+                                    .cloned()
+                            })
+                        });
                     // SubreportFieldName: the `0x0076` link-selection binding, else empty (the
                     // engine then reports the link parameter itself). The `0x0106` record's own
                     // trailing handle is no help here — it re-states the *main* report's field,

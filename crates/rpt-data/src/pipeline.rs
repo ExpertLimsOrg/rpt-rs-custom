@@ -173,7 +173,11 @@ fn build_dataset_inner(
     // value. ANDed with the selection formula below, and applied whatever the source: it identifies
     // the parent instance, not the report's criteria. Applied by value, not re-parsed per row.
     if !extra.is_empty() {
-        rows.retain(|row| extra.iter().all(|f| row.get(&f.field) == Some(&f.value)));
+        rows.retain(|row| {
+            extra
+                .iter()
+                .all(|f| row.get(&f.field).is_some_and(|v| link_values_match(v, &f.value)))
+        });
     }
 
     // 1. Record selection — keep rows whose selection formula evaluates true (absent = keep all).
@@ -413,12 +417,44 @@ fn type_default(value_type: rpt_model::FieldValueType) -> Value {
     }
 }
 
+/// Equality for a subreport link value. Exact equality, or — when one side is a number and the other
+/// text — numeric equality: a live SQL source can hand a key over as text (`CAST(.. AS nvarchar)`)
+/// while the parent row carries it as a number, and the two must still identify the same instance.
+fn link_values_match(row_value: &Value, link_value: &Value) -> bool {
+    if row_value == link_value {
+        return true;
+    }
+    let num = |v: &Value| match v {
+        Value::Number(n) | Value::Currency(n) => Some(*n),
+        Value::Str(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    let text_vs_number = matches!(
+        (row_value, link_value),
+        (Value::Str(_), Value::Number(_) | Value::Currency(_))
+            | (Value::Number(_) | Value::Currency(_), Value::Str(_))
+    );
+    text_vs_number && matches!((num(row_value), num(link_value)), (Some(a), Some(b)) if a == b)
+}
+
 #[cfg(test)]
 mod agg_tests {
     use super::aggregate::aggregate;
     use super::group::condition_is_bucketable;
     use super::*;
     use rpt_model::{GroupCondition, SummaryOperation};
+
+    #[test]
+    fn link_values_match_text_key_against_numeric_key() {
+        let n = Value::Number(61258.0);
+        assert!(link_values_match(&Value::Str("61258".into()), &n));
+        assert!(link_values_match(&Value::Str(" 61258 ".into()), &n));
+        assert!(!link_values_match(&Value::Str("61259".into()), &n));
+        assert!(!link_values_match(&Value::Str("abc".into()), &n));
+        assert!(link_values_match(&n, &n));
+        // Two texts stay a strict comparison ("01" is not "1").
+        assert!(!link_values_match(&Value::Str("01".into()), &Value::Str("1".into())));
+    }
 
     /// Aggregate over raw-column rows with no formulas/parameters (the summarized field is always a
     /// database column here) — the [`aggregate`] signature the summary-over-formula work extended.
