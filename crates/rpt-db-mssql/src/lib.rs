@@ -8,12 +8,15 @@
 //!
 //! SQL generation is pure ([`rpt_query`]); this crate only parses the URL, connects (TLS via the
 //! `native-tls` feature on [`tiberius`]), runs the string, and re-types cells. Text columns use
-//! `CAST(... AS nvarchar(max))` from [`rpt_query`]; binary columns are selected raw.
+//! `CAST(... AS nvarchar(max))` from [`rpt_query`]. Binary columns are fetched through the query's
+//! [`rpt_query::BinarySplit`] (each distinct value once), falling back to selecting them raw.
 
 use rpt_data::{Cell, Column, RowData, RowSource};
 use rpt_model::{Database, FieldValueType, Report};
-use rpt_query::{build_query_for_report, build_query_full, Dialect, QueryColumn, SqlQuery, Value};
-use std::future::Future;
+use rpt_query::{
+    build_query_for_report, build_query_full, BinarySplit, Dialect, QueryColumn, SqlQuery, Value,
+};
+use std::collections::HashMap;
 use tokio::net::TcpStream;
 use tokio_util::compat::TokioAsyncReadCompatExt;
 use tiberius::{AuthMethod, Client, Config, EncryptionLevel};
@@ -49,14 +52,24 @@ impl From<tiberius::error::Error> for MssqlError {
 
 /// Rows materialized from a SQL Server query ([`RowSource`] wrapper over [`RowData`]).
 #[derive(Debug, Clone)]
-pub struct MssqlSource(RowData);
+pub struct MssqlSource {
+    data: RowData,
+    binary_fallback: Option<String>,
+}
+
+impl MssqlSource {
+    /// Why the query's [`rpt_query::BinarySplit`] was abandoned for the original query, if it was.
+    pub fn binary_fallback(&self) -> Option<&str> {
+        self.binary_fallback.as_deref()
+    }
+}
 
 impl RowSource for MssqlSource {
     fn columns(&self) -> &[Column] {
-        self.0.columns()
+        self.data.columns()
     }
     fn rows(&self) -> Vec<rpt_data::Row> {
-        self.0.rows()
+        self.data.rows()
     }
 }
 
@@ -146,6 +159,17 @@ fn parse_mssql_url(raw: &str) -> Result<ParsedUrl, String> {
     })
 }
 
+impl std::fmt::Debug for ParsedUrl {
+    /// Leaves the password out.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedUrl")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Map common boolean text to ODBC-style `1`/`0` for declared boolean columns.
 fn bool_text_for_cell(s: &str) -> String {
     match s.trim() {
@@ -170,9 +194,9 @@ fn make_config(parsed: &ParsedUrl) -> Config {
     c
 }
 
-async fn connect_client(
-    config: &Config,
-) -> Result<Client<tokio_util::compat::Compat<TcpStream>>, MssqlError> {
+type Session = Client<tokio_util::compat::Compat<TcpStream>>;
+
+async fn connect_client(config: &Config) -> Result<Session, MssqlError> {
     let addr = config.get_addr();
     let tcp = TcpStream::connect(addr)
         .await
@@ -183,25 +207,89 @@ async fn connect_client(
         .map_err(MssqlError::from)
 }
 
-async fn server_version_async(cfg: Config) -> Option<String> {
-    let mut client = connect_client(&cfg).await.ok()?;
-    let stream = client.simple_query("SELECT @@VERSION").await.ok()?;
-    let row = stream.into_row().await.ok()??;
-    let full = row.try_get::<&str, usize>(0).ok().flatten()?.to_string();
-    full.lines().next().map(str::trim).map(String::from)
+/// Decode one result row. `binary` and `bool_mask` are positional over the selected columns.
+fn decode_row(
+    row: &tiberius::Row,
+    binary: &[bool],
+    bool_mask: &[bool],
+) -> Result<Vec<Option<Cell>>, MssqlError> {
+    let n = binary.len();
+    let mut cells = Vec::with_capacity(n);
+    for i in 0..n {
+        let is_bin = binary.get(i).copied().unwrap_or(false);
+        let is_bool = bool_mask.get(i).copied().unwrap_or(false);
+        let cell = if is_bin {
+            row.try_get::<&[u8], usize>(i)?
+                .map(|b| Cell::Bytes(b.to_vec()))
+        } else if is_bool {
+            if let Ok(Some(b)) = row.try_get::<bool, usize>(i) {
+                Some(Cell::Text(if b { "1".into() } else { "0".into() }))
+            } else if let Ok(Some(v)) = row.try_get::<u8, usize>(i) {
+                Some(Cell::Text(if v != 0 { "1".into() } else { "0".into() }))
+            } else if let Ok(Some(s)) = row.try_get::<&str, usize>(i) {
+                Some(Cell::Text(bool_text_for_cell(s)))
+            } else {
+                None
+            }
+        } else if let Ok(Some(s)) = row.try_get::<&str, usize>(i) {
+            Some(Cell::Text(s.to_string()))
+        } else if let Ok(Some(n)) = row.try_get::<i64, usize>(i) {
+            Some(Cell::Text(n.to_string()))
+        } else if let Ok(Some(n)) = row.try_get::<i32, usize>(i) {
+            Some(Cell::Text(n.to_string()))
+        } else if let Ok(Some(n)) = row.try_get::<f64, usize>(i) {
+            Some(Cell::Text(n.to_string()))
+        } else {
+            None
+        };
+        cells.push(cell);
+    }
+    Ok(cells)
 }
 
-fn block_on<F, T>(rt: &tokio::runtime::Runtime, f: F) -> Result<T, MssqlError>
-where
-    F: Future<Output = Result<T, MssqlError>>,
-{
-    rt.block_on(f)
+/// One row of a [`BinarySplit`] lookup: `(hash, bytes)`.
+type BlobPair = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// Index one binary column's `(hash, bytes)` pairs. `None` if a value came back without a hash, as
+/// it would then be indistinguishable from `NULL` in the main result.
+fn blob_map(pairs: impl IntoIterator<Item = BlobPair>) -> Option<HashMap<Vec<u8>, Vec<u8>>> {
+    let mut map = HashMap::new();
+    for pair in pairs {
+        match pair {
+            (Some(hash), Some(bytes)) => {
+                map.insert(hash, bytes);
+            }
+            (None, None) => {}
+            _ => return None,
+        }
+    }
+    Some(map)
+}
+
+/// Replace the hash at each of `positions` with its bytes from the matching entry of `blobs`. A
+/// `NULL` stays `NULL`. `None` if any hash is unknown (the data changed between the statements).
+fn restore_blobs(
+    mut rows: Vec<Vec<Option<Cell>>>,
+    positions: &[usize],
+    blobs: &[HashMap<Vec<u8>, Vec<u8>>],
+) -> Option<Vec<Vec<Option<Cell>>>> {
+    for row in &mut rows {
+        for (&position, map) in positions.iter().zip(blobs) {
+            let slot = row.get_mut(position)?;
+            if let Some(Cell::Bytes(hash)) = slot {
+                *hash = map.get(hash.as_slice())?.clone();
+            }
+        }
+    }
+    Some(rows)
 }
 
 /// An open SQL Server handle: [`ping`](Self::ping) then [`run`](Self::run).
 ///
-/// Each operation opens a fresh TCP + TDS session.
+/// One TCP + TDS session is opened on first use and reused. A failed operation discards it, so the
+/// next one reconnects.
 pub struct MssqlConn {
+    session: Option<Session>,
     rt: tokio::runtime::Runtime,
     config: Config,
 }
@@ -224,7 +312,7 @@ impl MssqlConn {
             DbError::connect(MssqlError(tiberius::error::Error::Conversion(msg.into())))
         })?;
         let config = make_config(&parsed);
-        let rt = tokio::runtime::Builder::new_multi_thread()
+        let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| {
@@ -232,7 +320,29 @@ impl MssqlConn {
                     e.to_string().into(),
                 )))
             })?;
-        Ok(MssqlConn { rt, config })
+        Ok(MssqlConn {
+            session: None,
+            rt,
+            config,
+        })
+    }
+
+    /// Send `sql` over the session, opening one if needed, and return the rows of every result set
+    /// (told apart by [`tiberius::Row::result_index`]).
+    fn query(&mut self, sql: &str) -> Result<Vec<tiberius::Row>, MssqlError> {
+        // Taken out, and put back only on success: a session that failed is never reused.
+        let session = self.session.take();
+        let config = &self.config;
+        let (session, rows) = self.rt.block_on(async move {
+            let mut session = match session {
+                Some(s) => s,
+                None => connect_client(config).await?,
+            };
+            let results = session.simple_query(sql).await?.into_results().await?;
+            Ok::<_, MssqlError>((session, results.into_iter().flatten().collect()))
+        })?;
+        self.session = Some(session);
+        Ok(rows)
     }
 
     /// `SELECT 1` probe.
@@ -241,95 +351,94 @@ impl MssqlConn {
     ///
     /// [`DbError::Query`] on failure.
     pub fn ping(&mut self) -> Result<(), DbError> {
-        let cfg = self.config.clone();
-        block_on(&self.rt, async move {
-            let mut client = connect_client(&cfg).await.map_err(MssqlError::from)?;
-            let stream = client.simple_query("SELECT 1").await.map_err(MssqlError::from)?;
-            stream
-                .into_first_result()
-                .await
-                .map_err(MssqlError::from)?;
-            Ok(())
-        })
-        .map_err(DbError::query)?;
+        self.query("SELECT 1").map_err(DbError::query)?;
         Ok(())
     }
 
     /// First line of `SELECT @@VERSION` for logs, or `None` if unavailable.
     pub fn server_version(&mut self) -> Option<String> {
-        let cfg = self.config.clone();
-        block_on(&self.rt, async move { Ok(server_version_async(cfg).await) })
-            .ok()
-            .flatten()
+        let rows = self.query("SELECT @@VERSION").ok()?;
+        let full = rows.first()?.try_get::<&str, usize>(0).ok().flatten()?;
+        full.lines().next().map(str::trim).map(String::from)
+    }
+
+    /// Run a [`BinarySplit`] batch and rebuild the original rows. The error is only the reason to
+    /// fall back to the original query, which is the one whose failure gets reported.
+    fn run_split(
+        &mut self,
+        split: &BinarySplit,
+        binary: &[bool],
+        bool_mask: &[bool],
+    ) -> Result<Vec<Vec<Option<Cell>>>, String> {
+        let results = self.query(&split.sql).map_err(|e| e.to_string())?;
+        let mut rows = Vec::new();
+        let mut pairs: Vec<Vec<BlobPair>> = vec![Vec::new(); split.columns.len()];
+        for row in &results {
+            match row.result_index() {
+                0 => rows.push(decode_row(row, binary, bool_mask).map_err(|e| e.to_string())?),
+                k => {
+                    let bytes = |i| {
+                        row.try_get::<&[u8], usize>(i)
+                            .map(|b| b.map(<[u8]>::to_vec))
+                            .map_err(|e| e.to_string())
+                    };
+                    pairs
+                        .get_mut(k - 1)
+                        .ok_or("unexpected extra result set")?
+                        .push((bytes(0)?, bytes(1)?));
+                }
+            }
+        }
+        let blobs = pairs
+            .into_iter()
+            .map(blob_map)
+            .collect::<Option<Vec<_>>>()
+            .ok_or("a binary value came back without its hash")?;
+        restore_blobs(rows, &split.columns, &blobs)
+            .ok_or_else(|| "a row's hash has no matching binary value".to_string())
     }
 
     /// Execute `query` and return rows. Boolean-declared columns read `bit` as `1`/`0` text.
+    ///
+    /// When the query has a [`BinarySplit`] it runs that instead, and the original SQL only if the
+    /// split fails (see [`MssqlSource::binary_fallback`]).
     ///
     /// # Errors
     ///
     /// [`DbError::Query`] on failure.
     pub fn run(&mut self, query: &SqlQuery, database: &Database) -> Result<MssqlSource, DbError> {
-        let cfg = self.config.clone();
-        let sql = query.sql.clone();
         let columns: Vec<Column> = query.result_columns();
         let bool_mask = bit_column_mask(database, &query.columns);
         let binary: Vec<bool> = columns.iter().map(|c| c.value_type.is_binary()).collect();
-        let n = columns.len();
 
-        let all_rows = block_on(&self.rt, async move {
-            let mut client = connect_client(&cfg).await.map_err(MssqlError::from)?;
-            let stream = client.simple_query(&sql).await.map_err(MssqlError::from)?;
-            let rows_vec = stream
-                .into_first_result()
-                .await
-                .map_err(MssqlError::from)?;
-            let mut out: Vec<Vec<Option<Cell>>> = Vec::new();
-            for row in rows_vec {
-                let mut cells = Vec::with_capacity(n);
-                for i in 0..n {
-                    let is_bin = binary.get(i).copied().unwrap_or(false);
-                    let is_bool = bool_mask.get(i).copied().unwrap_or(false);
-                    let cell = if is_bin {
-                        row.try_get::<&[u8], usize>(i)
-                            .map_err(MssqlError::from)?
-                            .map(|b| Cell::Bytes(b.to_vec()))
-                    } else if is_bool {
-                        if let Ok(Some(b)) = row.try_get::<bool, usize>(i) {
-                            Some(Cell::Text(if b { "1".into() } else { "0".into() }))
-                        } else if let Ok(Some(v)) = row.try_get::<u8, usize>(i) {
-                            Some(Cell::Text(if v != 0 {
-                                "1".into()
-                            } else {
-                                "0".into()
-                            }))
-                        } else if let Ok(Some(s)) = row.try_get::<&str, usize>(i) {
-                            Some(Cell::Text(bool_text_for_cell(s)))
-                        } else {
-                            None
-                        }
-                    } else if let Ok(Some(s)) = row.try_get::<&str, usize>(i) {
-                        Some(Cell::Text(s.to_string()))
-                    } else if let Ok(Some(n)) = row.try_get::<i64, usize>(i) {
-                        Some(Cell::Text(n.to_string()))
-                    } else if let Ok(Some(n)) = row.try_get::<i32, usize>(i) {
-                        Some(Cell::Text(n.to_string()))
-                    } else if let Ok(Some(n)) = row.try_get::<f64, usize>(i) {
-                        Some(Cell::Text(n.to_string()))
-                    } else {
-                        None
-                    };
-                    cells.push(cell);
-                }
-                out.push(cells);
-            }
-            Ok(out)
-        })
-        .map_err(|e| DbError::query(e).in_context(None, Some(&query.sql)))?;
+        let mut binary_fallback = None;
+        let split_rows = match &query.binary_split {
+            Some(split) => self
+                .run_split(split, &binary, &bool_mask)
+                .map_err(|reason| binary_fallback = Some(reason))
+                .ok(),
+            None => None,
+        };
+        let all_rows = match split_rows {
+            Some(rows) => rows,
+            None => self
+                .query(&query.sql)
+                .and_then(|rows| {
+                    rows.iter()
+                        .filter(|row| row.result_index() == 0)
+                        .map(|row| decode_row(row, &binary, &bool_mask))
+                        .collect()
+                })
+                .map_err(|e| DbError::query(e).in_context(None, Some(&query.sql)))?,
+        };
 
         let mut row_iter = all_rows.into_iter();
         let data = RowData::from_cells(columns, move || Ok(row_iter.next()))
             .map_err(DbError::query)?;
-        Ok(MssqlSource(data))
+        Ok(MssqlSource {
+            data,
+            binary_fallback,
+        })
     }
 }
 
@@ -416,5 +525,59 @@ mod tests {
     fn empty_instance_in_query_is_rejected() {
         let err = parse_mssql_url("mssql://u:p@h/db?instance=").unwrap_err();
         assert!(err.contains("empty"), "{err}");
+    }
+
+    fn hash(n: u8) -> Option<Cell> {
+        Some(Cell::Bytes(vec![n; 32]))
+    }
+
+    fn blobs(entries: &[(u8, &[u8])]) -> HashMap<Vec<u8>, Vec<u8>> {
+        blob_map(
+            entries
+                .iter()
+                .map(|(n, b)| (Some(vec![*n; 32]), Some(b.to_vec()))),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn restore_blobs_puts_each_column_back_and_keeps_order_null_and_empty() {
+        let text = |t: &str| Some(Cell::Text(t.into()));
+        let rows = vec![
+            vec![text("a"), hash(1), hash(1)],
+            vec![text("b"), None, hash(2)],
+            vec![text("c"), hash(2), None],
+        ];
+        let maps = [
+            blobs(&[(1, b"sign"), (2, b"")]),
+            blobs(&[(1, b"logo"), (2, b"seal")]),
+        ];
+        let bytes = |b: &[u8]| Some(Cell::Bytes(b.to_vec()));
+        assert_eq!(
+            restore_blobs(rows, &[1, 2], &maps).unwrap(),
+            vec![
+                vec![text("a"), bytes(b"sign"), bytes(b"logo")],
+                vec![text("b"), None, bytes(b"seal")],
+                vec![text("c"), bytes(b""), None],
+            ]
+        );
+    }
+
+    #[test]
+    fn restore_blobs_rejects_an_unknown_hash() {
+        let rows = vec![vec![hash(1)], vec![hash(9)]];
+        assert!(restore_blobs(rows, &[0], &[blobs(&[(1, b"x")])]).is_none());
+    }
+
+    #[test]
+    fn blob_map_skips_null_and_rejects_a_value_without_hash() {
+        assert!(blob_map([(None, None)]).unwrap().is_empty());
+        assert!(blob_map([(None, Some(Vec::new()))]).is_none());
+    }
+
+    #[test]
+    fn parsed_url_debug_hides_the_password() {
+        let p = parse_mssql_url("mssql://sa:hunter2@h/db").unwrap();
+        assert!(!format!("{p:?}").contains("hunter2"));
     }
 }

@@ -299,7 +299,13 @@ const DB_URL_VARS: [&str; 2] = ["RPT_DB_URL", "DATABASE_URL"];
 #[cfg(feature = "db")]
 pub struct Resolver {
     by_server: std::collections::HashMap<String, (Driver, String)>,
+    /// SQL Server sessions by connection URL, shared by every scope of this render.
+    #[cfg(feature = "db-mssql")]
+    mssql: MssqlSessions,
 }
+
+#[cfg(feature = "db-mssql")]
+type MssqlSessions = std::cell::RefCell<std::collections::HashMap<String, rpt_db_mssql::MssqlConn>>;
 
 #[cfg(feature = "db")]
 impl Resolver {
@@ -321,7 +327,11 @@ impl Resolver {
         if !missing.is_empty() {
             return Err(RenderError::Datasource(missing_urls_error(&missing)));
         }
-        Ok(Resolver { by_server })
+        Ok(Resolver {
+            by_server,
+            #[cfg(feature = "db-mssql")]
+            mssql: MssqlSessions::default(),
+        })
     }
 
     fn get(&self, server_key: &str) -> Option<&(Driver, String)> {
@@ -438,7 +448,7 @@ pub fn fetch_scope(
         #[cfg(feature = "db-sqlite")]
         Driver::Sqlite => fetch_scope_sqlite(database, inputs, url, log, comment),
         #[cfg(feature = "db-mssql")]
-        Driver::MsSql => fetch_scope_mssql(database, inputs, url, log, comment),
+        Driver::MsSql => fetch_scope_mssql(database, inputs, &resolver.mssql, url, log, comment),
         // A driver whose backend feature is not compiled in (or has no implementation yet).
         other => Err(RenderError::Datasource(not_implemented(*other))),
     };
@@ -632,6 +642,7 @@ fn fetch_scope_sqlite(
 fn fetch_scope_mssql(
     database: &rpt_reader::model::Database,
     inputs: &FetchInputs,
+    sessions: &MssqlSessions,
     url: &str,
     log: &crate::applog::Log,
     comment: Option<&str>,
@@ -639,6 +650,7 @@ fn fetch_scope_mssql(
     use rpt_data::RowSource;
     use rpt_db_mssql::MssqlConn;
     use rpt_query::{build_query_full, Dialect};
+    use std::collections::hash_map::Entry;
     use std::time::Instant;
 
     let param_pairs: Vec<(String, rpt_query::Value)> = inputs
@@ -658,36 +670,56 @@ fn fetch_scope_mssql(
         query = query.with_comment(c);
     }
     let qid = log.next_query_id();
-    let t0 = Instant::now();
-    log.info(
-        Comp::Data,
-        "connecting to SQL Server (blocks until the server responds)…",
-    );
-    let mut conn = MssqlConn::connect(url)?;
-    conn.ping().map_err(|e| {
-        let err: RenderError = e.into();
-        match err {
-            RenderError::Db { context, source, hint } => RenderError::Db {
-                context: format!("{context} (healthcheck SELECT 1 failed)"),
-                source,
-                hint,
-            },
-            other => other,
+    let mut sessions = sessions.borrow_mut();
+    let conn = match sessions.entry(url.to_string()) {
+        Entry::Occupied(open) => open.into_mut(),
+        Entry::Vacant(slot) => {
+            let t0 = Instant::now();
+            log.info(
+                Comp::Data,
+                "connecting to SQL Server (blocks until the server responds)…",
+            );
+            let mut conn = MssqlConn::connect(url)?;
+            conn.ping().map_err(|e| {
+                let err: RenderError = e.into();
+                match err {
+                    RenderError::Db {
+                        context,
+                        source,
+                        hint,
+                    } => RenderError::Db {
+                        context: format!("{context} (healthcheck SELECT 1 failed)"),
+                        source,
+                        hint,
+                    },
+                    other => other,
+                }
+            })?;
+            let ping_ms = t0.elapsed().as_millis();
+            if let Some(ver) = conn.server_version() {
+                log.info(
+                    Comp::Data,
+                    format!("healthcheck OK: SQL Server ({ping_ms} ms) — {ver}"),
+                );
+            } else {
+                log.info(
+                    Comp::Data,
+                    format!("healthcheck OK: SQL Server ({ping_ms} ms)"),
+                );
+            }
+            slot.insert(conn)
         }
-    })?;
-    let ping_ms = t0.elapsed().as_millis();
-    if let Some(ver) = conn.server_version() {
-        log.info(
+    };
+    log_query(qid, &query, inputs.selection, log);
+    if let Some(split) = query.binary_split.as_ref().filter(|_| log.is_verbose()) {
+        log.detail(
             Comp::Data,
-            format!("healthcheck OK: SQL Server ({ping_ms} ms) — {ver}"),
-        );
-    } else {
-        log.info(
-            Comp::Data,
-            format!("healthcheck OK: SQL Server ({ping_ms} ms)"),
+            format!(
+                "[query {qid}] binary values are fetched once each; SQL sent: {}",
+                split.sql
+            ),
         );
     }
-    log_query(qid, &query, inputs.selection, log);
     log.info(
         Comp::Data,
         format!(
@@ -700,6 +732,12 @@ fn fetch_scope_mssql(
 
     let t1 = Instant::now();
     let source = conn.run(&query, database)?;
+    if let Some(reason) = source.binary_fallback() {
+        log.info(
+            Comp::Data,
+            format!("[query {qid}] ran the original query, sending binaries per row: {reason}"),
+        );
+    }
     log.info(
         Comp::Data,
         format!(
