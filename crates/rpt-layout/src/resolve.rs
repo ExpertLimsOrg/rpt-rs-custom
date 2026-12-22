@@ -386,11 +386,10 @@ fn resolve_run(
             .unwrap_or_else(|| render_value_default(&group_name_value(text, state), loc));
     }
     // Any other parenthesized form is a summary (`Sum ({field})`); a bare name is a special field.
-    let value = if text.contains('(') {
-        summary_value(text, state)
-    } else {
-        special_value(text, report, ctx, state)
-    };
+    if text.contains('(') {
+        return render_value_in(&summary_value(text, state), fmt, loc);
+    }
+    let value = special_value(text, report, ctx, state);
     if is_page_count(text) {
         return page_count_display(&value, fmt, loc);
     }
@@ -1068,6 +1067,34 @@ mod tests {
             field: field.to_string(),
             value: Value::Number(n),
         }
+    }
+
+    /// A summary embedded in a text prints under the run's own format, as any embedded field does.
+    #[test]
+    fn embedded_summary_run_uses_its_own_format() {
+        use rpt_formula::eval::{Date, Time};
+        let state = ResolveState {
+            grand_summaries: Rc::new(vec![Summary {
+                operation: SummaryOperation::Maximum,
+                field: "t.end".to_string(),
+                value: Value::DateTime(Date::new(2026, 8, 18), Time::new(0, 0, 0)),
+            }]),
+            ..ResolveState::default()
+        };
+        let mut fmt = FieldFormat::default();
+        fmt.common.use_system_defaults = false;
+        fmt.date_time.order = rpt_model::DateTimeOrder::DateOnly;
+        fmt.date.system_default = rpt_model::DateSystemDefaultType::UseWindowsShortDate;
+        let shown = resolve_run(
+            "Maximum ({t.end})",
+            Some(&fmt),
+            &Report::default(),
+            None,
+            &state,
+            &Locale::from_tag("es-ES"),
+            &DiagSink::default(),
+        );
+        assert_eq!(shown, "18/08/2026");
     }
 
     #[test]

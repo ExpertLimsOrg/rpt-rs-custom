@@ -1170,6 +1170,57 @@ fn section_box_underlays_and_grows_with_the_band() {
     );
 }
 
+/// An opaque caption stored after a value it contains (a total bar) draws behind that value; one that
+/// contains nothing stored before it keeps its place.
+#[test]
+fn a_filled_caption_draws_behind_a_value_it_contains() {
+    let text = |name: &str, left: i32, width: i32, fill: Option<Color>| {
+        let mut o = ReportObject::default();
+        o.name = name.into();
+        o.bounds = Rect {
+            left: Twips(left),
+            top: Twips(0),
+            width: Twips(width),
+            height: Twips(240),
+        };
+        o.border.background_color = fill;
+        let mut t = TextObject::default();
+        t.text = name.into();
+        t.font_color.font.size_pt = 10.0;
+        o.kind = ReportObjectKind::Text(t);
+        o
+    };
+    let fill = |r| {
+        Some(Color {
+            a: 255,
+            r,
+            g: 0,
+            b: 128,
+        })
+    };
+    let mut report = tiny_report(15840);
+    report.report_definition.areas[1].sections[0].objects = vec![
+        text("amount", 6000, 700, None),
+        text("bar", 0, 7000, fill(1)),
+        text("apart", 7200, 900, fill(2)),
+    ];
+    let doc = rendered(&report, &numeric_rows(1));
+    let ops = &doc.pages[0].ops;
+    let filled = |r: u8| {
+        ops.iter()
+            .position(|op| {
+                matches!(op, DrawOp::Rect(x) if x.fill.as_ref().map(rpt_pages::Fill::representative_color) == fill(r))
+            })
+            .expect("fill")
+    };
+    let amount = ops
+        .iter()
+        .position(|op| matches!(op, DrawOp::Text(t) if t.text == "amount"))
+        .expect("amount");
+    assert!(filled(1) < amount, "the bar must not cover the amount");
+    assert!(amount < filled(2), "an unrelated caption keeps its order");
+}
+
 /// The page size layout draws `report` on under `locale_tag`.
 fn paper_under(report: &Report, locale_tag: &str) -> (i32, i32) {
     let ds = build_dataset(

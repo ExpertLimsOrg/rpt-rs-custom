@@ -197,12 +197,18 @@ impl Formatter<'_> {
         // them in object order. `height` is the band's grown height; the section's design height gates
         // a section-spanning box's growth (see `emit_object`).
         let design_height = section.height.0;
-        for boxes_first in [true, false] {
+        // The same goes for an opaque caption stored after a value it contains (a total bar).
+        let layer = |i: usize, obj: &ReportObject| match obj.kind {
+            ReportObjectKind::Box(_) => 0,
+            _ if backs_earlier_text(&section.objects[..i], obj) => 1,
+            _ => 2,
+        };
+        for pass in 0..3 {
             for (i, (obj, plan)) in section.objects.iter().zip(plans).enumerate() {
                 if Some(i) == skip {
                     continue;
                 }
-                if matches!(obj.kind, ReportObjectKind::Box(_)) != boxes_first {
+                if layer(i, obj) != pass {
                     continue;
                 }
                 if !matches!(obj.kind, ReportObjectKind::CrossTab(_))
@@ -1565,6 +1571,27 @@ fn line_endpoints(rect: Rect) -> (rpt_pages::Point, rpt_pages::Point) {
         let x = rect.left.0 + rect.width.0 / 2;
         (Point::new(x, rect.top.0), Point::new(x, rect.bottom().0))
     }
+}
+
+/// Whether `obj` is a filled text or field whose bounds wholly contain a text or field stored before
+/// it. Painting it in storage order would hide that text for good.
+fn backs_earlier_text(earlier: &[ReportObject], obj: &ReportObject) -> bool {
+    let is_text = |o: &ReportObject| {
+        matches!(
+            o.kind,
+            ReportObjectKind::Text(_) | ReportObjectKind::Field(_)
+        )
+    };
+    let holds = |b: &rpt_model::Rect| {
+        let a = &obj.bounds;
+        a.left.0 <= b.left.0
+            && a.top.0 <= b.top.0
+            && a.left.0 + a.width.0 >= b.left.0 + b.width.0
+            && a.top.0 + a.height.0 >= b.top.0 + b.height.0
+    };
+    is_text(obj)
+        && obj.border.background_color.is_some()
+        && earlier.iter().any(|o| is_text(o) && holds(&o.bounds))
 }
 
 /// Whether a field's value depends on the report's final page count — the `TotalPageCount` and
