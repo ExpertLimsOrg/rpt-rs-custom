@@ -272,18 +272,6 @@ pub(crate) fn field_text_marked(
     (text, mark)
 }
 
-/// The display string of a special field named by its bare placeholder (`PageNofM`, `PrintDate`, …),
-/// formatted with the locale's system defaults — the rendering an *embedded* special run produces.
-/// Used to patch a page-total run once the final page count is known.
-pub(crate) fn special_display(
-    placeholder: &str,
-    report: &Report,
-    state: &ResolveState,
-    loc: &Locale,
-) -> String {
-    render_value_default(&special_value(placeholder, report, None, state), loc)
-}
-
 /// Render a text object: its full literal content with every embedded field reference replaced by
 /// its resolved value.
 ///
@@ -403,7 +391,45 @@ fn resolve_run(
     } else {
         special_value(text, report, ctx, state)
     };
+    if is_page_count(text) {
+        return page_count_display(&value, fmt, loc);
+    }
     render_value_default(&value, loc)
+}
+
+/// Whether a special's placeholder names `PageNumber` or `TotalPageCount`.
+fn is_page_count(placeholder: &str) -> bool {
+    let key = placeholder.to_lowercase().replace(['{', '}', ' '], "");
+    matches!(key.as_str(), "pagenumber" | "totalpagecount")
+}
+
+/// A page number or count embedded in a text: a whole number, so the system default shows no
+/// decimals, while a format of the run's own is kept.
+fn page_count_display(value: &Value, fmt: Option<&FieldFormat>, loc: &Locale) -> String {
+    render_value(
+        value,
+        &field_format_spec(fmt, rpt_model::FieldValueType::Int32u, loc),
+        loc,
+    )
+}
+
+/// The total a text object is laid out with where it embeds a page total: a number no report
+/// reaches, so the final count can be put exactly where it goes (see [`total_display`]).
+pub(crate) const UNKNOWN_TOTAL_PAGES: i64 = 987_654_321;
+
+/// How `total` reads within an embedded page-total special: on its own for `TotalPageCount`, or as
+/// the last number of `PageNofM`.
+pub(crate) fn total_display(
+    placeholder: &str,
+    fmt: Option<&FieldFormat>,
+    total: i64,
+    loc: &Locale,
+) -> String {
+    if is_page_count(placeholder) {
+        page_count_display(&Value::Number(total as f64), fmt, loc)
+    } else {
+        total.to_string()
+    }
 }
 
 /// Stored conditional-format formula names, keyed exactly as `rpt-reader` decodes them from the record

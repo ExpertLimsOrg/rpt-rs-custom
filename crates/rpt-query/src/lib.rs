@@ -294,6 +294,24 @@ pub fn build_query_full(
     params: &[(String, Value)],
     dialect: Dialect,
 ) -> Result<SqlQuery, QueryError> {
+    build_query_typed(database, sql_exprs, &[], selection, params, dialect)
+}
+
+/// [`build_query_full`], told the declared types of the SQL Expression fields (by name). Only SQL
+/// Server uses them, and only the date and time ones: such a column has to be asked for in ISO form
+/// (see [`raw_select_item`]). Elsewhere, and for every other type, an expression is read as text.
+///
+/// # Errors
+///
+/// [`QueryError::NoTables`] if the report binds no database table.
+pub fn build_query_typed(
+    database: &Database,
+    sql_exprs: &[(String, String)],
+    expr_types: &[(String, FieldValueType)],
+    selection: Option<&str>,
+    params: &[(String, Value)],
+    dialect: Dialect,
+) -> Result<SqlQuery, QueryError> {
     if database.tables.is_empty() {
         return Err(QueryError::NoTables);
     }
@@ -319,7 +337,10 @@ pub fn build_query_full(
         columns.push(QueryColumn {
             alias: String::new(),
             field: name.clone(),
-            value_type: FieldValueType::String,
+            value_type: expr_types
+                .iter()
+                .find(|(n, t)| n == name && dialect == Dialect::Mssql && is_date_or_time(*t))
+                .map_or(FieldValueType::String, |(_, t)| *t),
             expr: Some(text.clone()),
         });
     }
@@ -395,7 +416,12 @@ pub fn build_query_for_report(
 ) -> Result<SqlQuery, QueryError> {
     let used = used_database_fields(report);
     let pruned = prune_database(&report.database, &used);
-    build_query_full(&pruned, sql_exprs, selection, params, dialect)
+    let expr_types: Vec<(String, FieldValueType)> = report
+        .data_definition
+        .sql_expression_fields()
+        .map(|(f, _)| (f.name.clone(), f.value_type))
+        .collect();
+    build_query_typed(&pruned, sql_exprs, &expr_types, selection, params, dialect)
 }
 
 /// Whether a table is a Crystal SQL Command (author-written raw SQL), which is passed through
@@ -569,18 +595,35 @@ fn raw_select_list(columns: &[QueryColumn], dialect: Dialect) -> String {
 
 /// One column of [`raw_select_list`].
 fn raw_select_item(c: &QueryColumn, dialect: Dialect) -> String {
+    // SQL Server's default text form of a date ("Sep 30 2026 11:19AM") follows the server's
+    // language and is not readable back; style 126 is ISO 8601. It leaves a text column as it is.
+    let as_text = |expr: String| {
+        if dialect == Dialect::Mssql && is_date_or_time(c.value_type) {
+            format!("CONVERT(nvarchar(max), {expr}, 126)")
+        } else {
+            dialect.cast_text(&expr)
+        }
+    };
     match &c.expr {
         // A SQL Expression field: the raw fragment (verbatim, in parens) cast to text and aliased by
         // its field name.
         Some(e) => format!(
             "{} AS {}",
-            dialect.cast_text(&format!("({e})")),
+            as_text(format!("({e})")),
             dialect.quote_ident(&c.field)
         ),
         // A binary (blob/bytea) column is selected raw so its bytes survive a text cast.
         None if c.value_type.is_binary() => dialect.qualify(&c.alias, &c.field),
-        None => dialect.cast_text(&dialect.qualify(&c.alias, &c.field)),
+        None => as_text(dialect.qualify(&c.alias, &c.field)),
     }
+}
+
+/// Whether a declared type is a date, a time or both.
+fn is_date_or_time(t: FieldValueType) -> bool {
+    matches!(
+        t,
+        FieldValueType::Date | FieldValueType::Time | FieldValueType::DateTime
+    )
 }
 
 /// The [`BinarySplit`] of a SQL Server query, or `None` when it selects no binary column.
@@ -1621,6 +1664,67 @@ mod tests {
     fn mssql_without_binary_columns_has_no_split() {
         let q = build_query_in(&blob_db(&[]), Dialect::Mssql).unwrap();
         assert!(q.binary_split.is_none());
+    }
+
+    fn dated_database() -> Database {
+        let field = |name: &str, value_type| rpt_model::DbFieldDef {
+            name: name.into(),
+            value_type,
+            ..Default::default()
+        };
+        Database {
+            tables: vec![Table {
+                name: "t".into(),
+                alias: "t".into(),
+                data_fields: vec![
+                    field("d", FieldValueType::Date),
+                    field("h", FieldValueType::Time),
+                    field("dh", FieldValueType::DateTime),
+                    field("n", FieldValueType::Number),
+                    field("s", FieldValueType::String),
+                    field("sign", FieldValueType::Blob),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mssql_asks_for_date_columns_in_iso_in_both_forms() {
+        let exprs = [
+            ("when".to_string(), "GETDATE()".to_string()),
+            ("label".to_string(), "'x'".to_string()),
+        ];
+        let types = [("when".to_string(), FieldValueType::DateTime)];
+        let q = build_query_typed(&dated_database(), &exprs, &types, None, &[], Dialect::Mssql)
+            .unwrap();
+        let split = q.binary_split.as_ref().expect("a blob is selected");
+        for sql in [&q.sql, &split.sql] {
+            for column in ["[t].[d]", "[t].[h]", "[t].[dh]", "(GETDATE())"] {
+                let iso = format!("CONVERT(nvarchar(max), {column}, 126)");
+                assert!(sql.contains(&iso), "{iso} missing from {sql}");
+            }
+            for other in ["[t].[n]", "[t].[s]", "('x')"] {
+                let cast = format!("CAST({other} AS nvarchar(max))");
+                assert!(sql.contains(&cast), "{cast} missing from {sql}");
+            }
+        }
+        assert_eq!(q.columns[6].value_type, FieldValueType::DateTime);
+        assert_eq!(q.columns[7].value_type, FieldValueType::String);
+    }
+
+    #[test]
+    fn only_mssql_changes_how_dates_are_asked_for() {
+        let exprs = [("when".to_string(), "now()".to_string())];
+        let types = [("when".to_string(), FieldValueType::DateTime)];
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let typed =
+                build_query_typed(&dated_database(), &exprs, &types, None, &[], dialect).unwrap();
+            let plain = build_query_full(&dated_database(), &exprs, None, &[], dialect).unwrap();
+            assert_eq!(typed, plain);
+            assert!(!typed.sql.contains("CONVERT"));
+        }
     }
 
     #[test]

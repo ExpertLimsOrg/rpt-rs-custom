@@ -655,3 +655,193 @@ fn rewritten_page_total_run_keeps_character_spacing_in_its_advance() {
         );
     }
 }
+
+/// `Page: {PageNumber}/{TotalPageCount}` in the page footer, the runs carrying `format`, over
+/// `rows` one-per-page records. Returns the footer text of every page.
+fn page_captions(rows: usize, format: Option<FieldFormat>, per_group: bool) -> Vec<String> {
+    let mut caption = run_text_object(
+        "Caption",
+        &[
+            ("Page: ", None),
+            ("PageNumber", Some("PageNumber")),
+            ("/", None),
+            ("TotalPageCount", Some("TotalPageCount")),
+        ],
+        0,
+    );
+    if let ReportObjectKind::Text(t) = &mut caption.kind {
+        for run in t.paragraphs[0].runs.iter_mut() {
+            if run.field_ref.is_some() {
+                run.format = format.clone();
+            }
+        }
+    }
+    let mut report = Report::default();
+    report.print_options.content_width = Twips(12240);
+    report.print_options.content_height = Twips(6000);
+    // Tall enough for one detail per page.
+    let detail = section(
+        AreaSectionKind::Detail,
+        "D",
+        5000,
+        vec![text_object("R", "row", 0)],
+    );
+    report.report_definition.areas = vec![
+        area(AreaSectionKind::Detail, vec![detail]),
+        area(
+            AreaSectionKind::PageFooter,
+            vec![section(
+                AreaSectionKind::PageFooter,
+                "PF",
+                300,
+                vec![caption],
+            )],
+        ),
+    ];
+    if per_group {
+        let mut g = Group::default();
+        g.condition_field = "t.g".into();
+        report.data_definition.groups = vec![g];
+        let mut gf = section(AreaSectionKind::GroupFooter, "GF", 0, vec![]);
+        gf.format.base.reset_page_number_after = true;
+        gf.format.base.new_page_after = true;
+        report.report_definition.areas.push(group_area(
+            AreaSectionKind::GroupFooter,
+            "GF1",
+            vec![gf],
+        ));
+    }
+    // With groups: group `a` holds two records, group `b` the rest.
+    let cells: Vec<[&str; 1]> = (0..rows).map(|i| [if i < 2 { "a" } else { "b" }]).collect();
+    let slices: Vec<&[&str]> = cells.iter().map(|c| c.as_slice()).collect();
+    let saved = saved_data(&[("t.g", FieldValueType::String)], &slices);
+    let ds = build_dataset(&SavedDataSource::new(&saved), &report.data_definition);
+    let formulas = rpt_data::compile_formulas(&report.data_definition);
+    layout(&report, &ds, &formulas)
+        .pages
+        .iter()
+        .flat_map(|p| &p.ops)
+        .filter_map(|op| match op {
+            DrawOp::Text(t) if t.text.starts_with("Page") => Some(t.text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn page_number_and_total_in_one_text_keep_their_places_as_integers() {
+    assert_eq!(
+        page_captions(3, None, false),
+        vec!["Page: 1/3", "Page: 2/3", "Page: 3/3"]
+    );
+}
+
+#[test]
+fn an_explicit_page_number_format_is_kept() {
+    let format = FieldFormat {
+        common: CommonFieldFormat {
+            use_system_defaults: false,
+            ..Default::default()
+        },
+        numeric: NumericFieldFormat {
+            decimal_places: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        page_captions(2, Some(format), false),
+        vec!["Page: 1.0/2.0", "Page: 2.0/2.0"]
+    );
+}
+
+#[test]
+fn a_page_number_reset_gives_each_stretch_its_own_total() {
+    assert_eq!(
+        page_captions(5, None, true),
+        vec![
+            "Page: 1/2",
+            "Page: 2/2",
+            "Page: 1/3",
+            "Page: 2/3",
+            "Page: 3/3"
+        ]
+    );
+}
+
+/// A hidden section is the usual place for an accumulator formula: it prints nothing, but it has to
+/// run for every record.
+#[test]
+fn formulas_in_a_suppressed_section_still_run() {
+    use rpt_model::{FieldDef, FieldKindData, FieldObject, FieldRefKind, Formula, FormulaField};
+
+    let formula = |name: &str, text: &str| {
+        let mut def = FieldDef::default();
+        def.name = name.to_string();
+        def.value_type = FieldValueType::Number;
+        def.kind = FieldKindData::Formula(FormulaField {
+            text: Formula(text.to_string()),
+            ..FormulaField::default()
+        });
+        def
+    };
+    let formula_object = |name: &str| {
+        let mut field = FieldObject::default();
+        field.data_source = format!("{{@{name}}}");
+        field.ref_kind = FieldRefKind::Formula;
+        let mut obj = text_object(name, "", 0);
+        obj.kind = ReportObjectKind::Field(Box::new(field));
+        obj
+    };
+    for conditional in [true, false] {
+        let mut hidden = section(
+            AreaSectionKind::Detail,
+            "Hidden",
+            300,
+            vec![formula_object("add")],
+        );
+        if conditional {
+            hidden.condition_formulas = vec![("Section_Visibility".into(), "true".into())];
+        } else {
+            hidden.format.base.suppress = true;
+        }
+        let mut report = Report::default();
+        report.print_options.content_width = Twips(12240);
+        report.print_options.content_height = Twips(15840);
+        report.data_definition.field_definitions = vec![
+            formula(
+                "add",
+                "WhilePrintingRecords; Global NumberVar n; n := n + 1",
+            ),
+            formula("show", "WhilePrintingRecords; Global NumberVar n; n"),
+        ];
+        report.report_definition.areas = vec![
+            area(AreaSectionKind::Detail, vec![hidden]),
+            area(
+                AreaSectionKind::ReportFooter,
+                vec![section(
+                    AreaSectionKind::ReportFooter,
+                    "RF",
+                    300,
+                    vec![formula_object("show")],
+                )],
+            ),
+        ];
+        let saved = saved_data(
+            &[("t.x", FieldValueType::Number)],
+            &[&["1"], &["2"], &["3"]],
+        );
+        let ds = build_dataset(&SavedDataSource::new(&saved), &report.data_definition);
+        let formulas = rpt_data::compile_formulas(&report.data_definition);
+        let doc = layout(&report, &ds, &formulas);
+        let texts: Vec<&str> = doc.pages[0]
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Text(t) => Some(t.text.trim()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["3.00"], "conditional: {conditional}");
+    }
+}

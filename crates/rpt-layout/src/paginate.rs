@@ -9,8 +9,8 @@ use crate::{
 };
 use rpt_data::{DataContext, GroupInstance, Row};
 use rpt_model::{
-    AreaSectionKind, LineSpacing, Paragraph, ReadingOrder, ReportObject, ReportObjectKind, Section,
-    Twips,
+    AreaSectionKind, FieldRefKind, LineSpacing, Paragraph, ReadingOrder, ReportObject,
+    ReportObjectKind, Section, Twips,
 };
 use rpt_pages::{FontSpec, ObjectKind, Page, PageCheckpoint, TextAlign, TextLayout};
 use std::rc::Rc;
@@ -185,6 +185,8 @@ impl<'a> Formatter<'a> {
         // Set by the `Field` arm below when the field prints one currency symbol per page; the plan
         // carries it so the emit path can record a fixup without resolving the value again.
         let mut currency = None;
+        // Set when the text embeds a page total, which is not known yet.
+        let mut holds_unknown_total = false;
         // `reading_order` (Text/FieldHeading only) sets the paragraph's base direction; `paragraphs`
         // carries per-paragraph indentation for a text object (fields/headings have none).
         let (raw, font, color, kind, reading_order, paragraphs): (
@@ -216,7 +218,14 @@ impl<'a> Formatter<'a> {
                 None,
             ),
             ReportObjectKind::Text(t) => (
-                text_display(self.report, t, ctx, state, &self.locale, &self.diagnostics),
+                {
+                    let mut state = state.clone();
+                    if crate::place::total_page_dependent_runs(t).next().is_some() {
+                        state.total_pages = crate::resolve::UNKNOWN_TOTAL_PAGES;
+                        holds_unknown_total = true;
+                    }
+                    text_display(self.report, t, ctx, &state, &self.locale, &self.diagnostics)
+                },
                 font_of(&t.font_color.font),
                 cond_color(&t.font_color.condition_formulas, cond::FONT_COLOR, ctx)
                     .unwrap_or(t.font_color.color),
@@ -243,6 +252,7 @@ impl<'a> Formatter<'a> {
                 color,
                 kind,
                 currency,
+                holds_unknown_total: false,
                 qr_url: Some(url.to_string()),
             });
         }
@@ -299,6 +309,30 @@ impl<'a> Formatter<'a> {
         let word_wrap =
             Self::should_word_wrap(section.kind, obj, allow_grow);
         let mut lines: Vec<LayoutLine> = Vec::new();
+        // A text with an unknown page total is wrapped at the width of the provisional one.
+        let mut marked = None;
+        let raw = match &obj.kind {
+            ReportObjectKind::Text(t) if holds_unknown_total => {
+                let mut provisional = raw.clone();
+                for run in crate::place::total_page_dependent_runs(t) {
+                    let shown = |total| {
+                        crate::resolve::total_display(
+                            &run.text,
+                            run.format.as_ref(),
+                            total,
+                            &self.locale,
+                        )
+                    };
+                    provisional = provisional.replace(
+                        &shown(crate::resolve::UNKNOWN_TOTAL_PAGES),
+                        &shown(state.total_pages),
+                    );
+                }
+                marked = Some(raw);
+                provisional
+            }
+            _ => raw,
+        };
         for (i, seg) in raw.split('\n').enumerate() {
             let para = paragraphs.and_then(|ps| ps.get(i));
             let indent = para.map(|p| p.indent).unwrap_or_default();
@@ -376,11 +410,23 @@ impl<'a> Formatter<'a> {
                 character_spacing: Twips(0),
             });
         }
+        // Where nothing wrapped, the lines take the marker back and the final count replaces it.
+        // A wrapped text keeps the provisional total.
+        holds_unknown_total = false;
+        if let Some(marked) = &marked {
+            if marked.split('\n').count() == lines.len() {
+                for (line, text) in lines.iter_mut().zip(marked.split('\n')) {
+                    line.text = text.to_string();
+                }
+                holds_unknown_total = true;
+            }
+        }
         Some(TextPlan {
             lines,
             color,
             kind,
             currency,
+            holds_unknown_total,
             qr_url: None,
         })
     }
@@ -402,12 +448,11 @@ impl<'a> Formatter<'a> {
         underlay_end: Option<UnderlayEnd>,
         allow_overflow_break: bool,
     ) -> bool {
-        if section.format.base.suppress {
-            return false;
-        }
         let empty = Row::default();
         let probe = self.context(row.unwrap_or(&empty), state);
-        if crate::resolve::section_suppressed(section, Some(&probe)) {
+        if section.format.base.suppress || crate::resolve::section_suppressed(section, Some(&probe))
+        {
+            self.run_hidden_formulas(section, &probe, state);
             return false;
         }
         // NewPageBefore on this band, or a deferred NewPageAfter from the previous band, starts a
@@ -1064,6 +1109,7 @@ impl<'a> Formatter<'a> {
         // A section with ResetPageNumberAfter set the counter to restart here: the new page prints
         // as page 1 (the increment below lands on 1 from 0).
         if self.pending_page_number_reset {
+            self.numbering_starts.push(self.pages.len());
             self.page_number = 0;
             self.pending_page_number_reset = false;
         }
@@ -1133,12 +1179,12 @@ impl<'a> Formatter<'a> {
         self.in_report_header = true;
         for s in rh {
             let state = self.state(None);
-            if s.format.base.suppress {
-                continue;
-            }
             let empty = Row::default();
             let ctx = Some(self.context(first.unwrap_or(&empty), &state));
-            if crate::resolve::section_suppressed(s, ctx.as_ref()) {
+            if s.format.base.suppress || crate::resolve::section_suppressed(s, ctx.as_ref()) {
+                if let Some(ctx) = &ctx {
+                    self.run_hidden_formulas(s, ctx, &state);
+                }
                 continue;
             }
             let prev_host_row = self.subreport_host_row;
@@ -1182,6 +1228,24 @@ impl<'a> Formatter<'a> {
         self.end_spans_at_page_break();
         let page = std::mem::replace(&mut self.cur, Page::new(0, self.page_size));
         self.pages.push(page);
+    }
+
+    /// Evaluate the formula fields of a section that prints nothing. The engine runs them all the
+    /// same, which is how a hidden section accumulates into a variable.
+    fn run_hidden_formulas(&self, section: &Section, ctx: &DataContext, state: &ResolveState) {
+        for obj in &section.objects {
+            if let ReportObjectKind::Field(f) = &obj.kind {
+                if f.ref_kind == FieldRefKind::Formula {
+                    crate::resolve::field_value(
+                        self.report,
+                        f,
+                        Some(ctx),
+                        state,
+                        &self.diagnostics,
+                    );
+                }
+            }
+        }
     }
 
     /// Emit an already-positioned band without the overflow check. `allow_grow` selects the band

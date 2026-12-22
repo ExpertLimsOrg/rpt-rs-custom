@@ -448,7 +448,22 @@ pub fn fetch_scope(
         #[cfg(feature = "db-sqlite")]
         Driver::Sqlite => fetch_scope_sqlite(database, inputs, url, log, comment),
         #[cfg(feature = "db-mssql")]
-        Driver::MsSql => fetch_scope_mssql(database, inputs, &resolver.mssql, url, log, comment),
+        Driver::MsSql => {
+            let expr_types: Vec<_> = report
+                .data_definition
+                .sql_expression_fields()
+                .map(|(f, _)| (f.name.clone(), f.value_type))
+                .collect();
+            fetch_scope_mssql(
+                database,
+                inputs,
+                &expr_types,
+                &resolver.mssql,
+                url,
+                log,
+                comment,
+            )
+        }
         // A driver whose backend feature is not compiled in (or has no implementation yet).
         other => Err(RenderError::Datasource(not_implemented(*other))),
     };
@@ -642,6 +657,7 @@ fn fetch_scope_sqlite(
 fn fetch_scope_mssql(
     database: &rpt_reader::model::Database,
     inputs: &FetchInputs,
+    expr_types: &[(String, rpt_reader::model::FieldValueType)],
     sessions: &MssqlSessions,
     url: &str,
     log: &crate::applog::Log,
@@ -649,7 +665,7 @@ fn fetch_scope_mssql(
 ) -> Result<Box<dyn rpt_data::RowSource>, RenderError> {
     use rpt_data::RowSource;
     use rpt_db_mssql::MssqlConn;
-    use rpt_query::{build_query_full, Dialect};
+    use rpt_query::{build_query_typed, Dialect};
     use std::collections::hash_map::Entry;
     use std::time::Instant;
 
@@ -658,9 +674,10 @@ fn fetch_scope_mssql(
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let mut query = build_query_full(
+    let mut query = build_query_typed(
         database,
         inputs.sql_exprs,
+        expr_types,
         inputs.selection,
         &param_pairs,
         Dialect::Mssql,

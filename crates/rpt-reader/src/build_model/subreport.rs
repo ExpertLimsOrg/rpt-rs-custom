@@ -203,6 +203,29 @@ fn add_link_bindings(body: &str, map: &mut HashMap<String, String>) {
 pub(crate) struct SubLinkMeta {
     pub(crate) index_names: HashMap<u16, String>,
     pub(crate) bindings: HashMap<String, String>,
+    /// The names of the parameters the subreport declares.
+    pub(crate) parameters: Vec<String>,
+}
+
+/// The subreport parameter a link feeds, if any.
+fn linked_parameter(rec: &LinkRecord, meta: Option<&SubLinkMeta>) -> Option<String> {
+    let meta = meta?;
+    let conventional = format!("Pm-{}", rec.main_field);
+    meta.index_names
+        .get(&rec.param_index)
+        .cloned()
+        // Some files carry no index→name table. The link parameter is then named by convention
+        // `Pm-<main field>`, and the `0x0076` bindings are keyed by that name — so a binding of
+        // that name identifies the parameter.
+        // A parameter that only a condition formula reads has no binding; it is declared under
+        // that name all the same.
+        .or_else(|| {
+            meta.bindings
+                .keys()
+                .chain(&meta.parameters)
+                .find(|k| k.eq_ignore_ascii_case(&conventional))
+                .cloned()
+        })
 }
 
 /// Raise each subreport (`Subdocument N` storage) into a nested [`Report`](crate::model::Report). A
@@ -270,6 +293,11 @@ pub(crate) fn build_subreports(
             SubLinkMeta {
                 index_names: subreport_param_index_names(&contents, prompt_xml.as_deref()),
                 bindings: subreport_link_bindings(&contents),
+                parameters: report
+                    .data_definition
+                    .parameter_fields()
+                    .map(|(fd, _)| fd.name.clone())
+                    .collect(),
             },
         );
         out.push(crate::model::Subreport {
@@ -329,21 +357,7 @@ pub(crate) fn attach(
             sub.links = entries
                 .iter()
                 .map(|rec| {
-                    let param = meta
-                        .and_then(|m| m.index_names.get(&rec.param_index))
-                        .cloned()
-                        // Some files carry no index→name table. The link parameter is then named by
-                        // convention `Pm-<main field>`, and the `0x0076` bindings are keyed by that
-                        // name — so a binding of that name identifies the parameter.
-                        .or_else(|| {
-                            let conventional = format!("Pm-{}", rec.main_field);
-                            meta.and_then(|m| {
-                                m.bindings
-                                    .keys()
-                                    .find(|k| k.eq_ignore_ascii_case(&conventional))
-                                    .cloned()
-                            })
-                        });
+                    let param = linked_parameter(rec, meta);
                     // SubreportFieldName: the `0x0076` link-selection binding, else empty (the
                     // engine then reports the link parameter itself). The `0x0106` record's own
                     // trailing handle is no help here — it re-states the *main* report's field,
@@ -384,5 +398,31 @@ pub(crate) fn attach(
                 sr.links = links.clone();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_parameter_used_only_outside_the_selection_is_still_linked_by_its_name() {
+        let rec = LinkRecord {
+            param_index: 3,
+            main_field: "?Flag".into(),
+        };
+        let meta = SubLinkMeta {
+            parameters: vec!["Pm-t.id".into(), "Pm-?Flag".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            linked_parameter(&rec, Some(&meta)).as_deref(),
+            Some("Pm-?Flag")
+        );
+        let other = LinkRecord {
+            param_index: 3,
+            main_field: "?Fla".into(),
+        };
+        assert_eq!(linked_parameter(&other, Some(&meta)), None);
     }
 }

@@ -843,13 +843,20 @@ fn str_or_null(cell: Option<&String>) -> Value {
 /// A date cell is either ISO text (live-DB cast) or an integer Julian-day serial (saved batch). A
 /// saved `Date` is a 4-byte day count, so it has no time half to carry.
 fn parse_date_cell(s: &str) -> Option<Date> {
-    parse_iso_date(s).or_else(|| parse_serial(s).map(Date::from_julian_serial))
+    // The column behind a date field can hold a time too.
+    let day = s.trim().split([' ', 'T']).next().unwrap_or(s);
+    parse_iso_date(day).or_else(|| parse_serial(s).map(Date::from_julian_serial))
 }
 
 /// A time cell is either ISO text (live-DB cast) or an integer seconds-since-midnight serial, the
 /// 4-byte form a saved batch stores a `Time` field in.
 fn parse_time_cell(s: &str) -> Option<Time> {
-    parse_iso_time(s).or_else(|| {
+    // The column behind a time field can hold a date too.
+    let after_date = || {
+        let (date, time) = s.trim().split_once([' ', 'T'])?;
+        parse_iso_date(date).and_then(|_| parse_iso_time(time))
+    };
+    parse_iso_time(s).or_else(after_date).or_else(|| {
         parse_serial(s)
             .filter(|&n| day_seconds(n))
             .map(Time::from_seconds)
@@ -937,6 +944,37 @@ fn parse_iso_datetime(s: &str) -> Option<(Date, Time)> {
 mod tests {
     use super::*;
     use rpt_model::{DbFieldDef, SavedColumn, Table};
+
+    /// SQL Server's ISO form (style 126), also when the column is wider than the declared type.
+    #[test]
+    fn iso_cells_read_under_each_date_type() {
+        let read = |t, s: &str| cell_to_value(t, Some(&Cell::Text(s.into())));
+        let day = Date::new(2026, 9, 30);
+        let hour = Time::new(11, 19, 5);
+        for text in [
+            "2026-09-30T11:19:05",
+            "2026-09-30T11:19:05.123",
+            "2026-09-30T11:19:05.1234567",
+            "2026-09-30T11:19:05+02:00",
+        ] {
+            assert_eq!(
+                read(FieldValueType::DateTime, text),
+                Value::DateTime(day, hour),
+                "{text}"
+            );
+            assert_eq!(read(FieldValueType::Date, text), Value::Date(day), "{text}");
+            assert_eq!(
+                read(FieldValueType::Time, text),
+                Value::Time(hour),
+                "{text}"
+            );
+        }
+        assert_eq!(read(FieldValueType::Date, "2026-09-30"), Value::Date(day));
+        assert_eq!(
+            read(FieldValueType::Time, "11:19:05.0000000"),
+            Value::Time(hour)
+        );
+    }
 
     /// A boolean arrives as text from the driver: a word from PostgreSQL, a number from SQLite and SQL
     /// Server. Both read the same way; a null stays null.

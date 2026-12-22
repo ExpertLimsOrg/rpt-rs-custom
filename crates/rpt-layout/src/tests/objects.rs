@@ -696,3 +696,24 @@ fn group_footers_fall_back_to_reverse_when_names_do_not_pair() {
     assert_eq!(ordered[0][0].name, "yFooter");
     assert_eq!(ordered[1][0].name, "xFooter");
 }
+
+#[test]
+fn group_footers_with_designer_numbered_names_pair_by_position() {
+    // The designer numbers areas as they are created, so after groups are inserted or reordered the
+    // digits of a header and its footer need not agree. Footers are stored innermost-first.
+    let header_keys = ["GroupHeaderArea1", "GroupHeaderArea2", "GroupHeaderArea3"]
+        .iter()
+        .map(|n| crate::group_area_key(n, "Header"))
+        .collect::<Vec<_>>();
+    let names = ["GroupFooterArea3", "GroupFooterArea1", "GroupFooterArea2"];
+    let secs = names.map(footer_section);
+    let footer_entries = names
+        .iter()
+        .zip(&secs)
+        .map(|(n, s)| (crate::group_area_key(n, "Footer"), vec![s]))
+        .collect();
+    let ordered = crate::order_group_footers(&header_keys, footer_entries);
+    assert_eq!(ordered[0][0].name, "GroupFooterArea2", "outermost");
+    assert_eq!(ordered[1][0].name, "GroupFooterArea1");
+    assert_eq!(ordered[2][0].name, "GroupFooterArea3", "innermost");
+}
