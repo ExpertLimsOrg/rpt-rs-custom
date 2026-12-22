@@ -78,6 +78,18 @@ impl RenderError {
         self
     }
 
+    /// The process exit code this failure ends with: [`EXIT_TRANSIENT`] for a passing database
+    /// failure (worth retrying), [`EXIT_FAILURE`] for everything else.
+    pub fn exit_code(&self) -> u8 {
+        #[cfg(feature = "db")]
+        if let RenderError::Db { source, .. } = self {
+            if is_transient(source.as_ref()) {
+                return EXIT_TRANSIENT;
+            }
+        }
+        EXIT_FAILURE
+    }
+
     /// Extra lines a reporter should print beneath this error's message, if it carries any.
     pub fn hint(&self) -> Option<&str> {
         match self {
@@ -87,6 +99,23 @@ impl RenderError {
             _ => None,
         }
     }
+}
+
+/// The render failed.
+pub const EXIT_FAILURE: u8 = 1;
+/// The database could not be reached or asked for a retry: the same command may succeed later.
+pub const EXIT_TRANSIENT: u8 = 3;
+
+/// Whether a driver failure is a passing one, told by the types in its cause chain.
+#[cfg(feature = "db")]
+fn is_transient(err: &(dyn Error + 'static)) -> bool {
+    std::iter::successors(Some(err), |&e| e.source()).any(|e| {
+        #[cfg(feature = "db-mssql")]
+        if let Some(mssql) = e.downcast_ref::<rpt_db_mssql::MssqlError>() {
+            return mssql.is_transient();
+        }
+        e.is::<std::io::Error>()
+    })
 }
 
 #[cfg(feature = "db-postgres")]
@@ -160,4 +189,32 @@ pub fn install_panic_hook() {
         eprintln!("{info}");
         eprintln!("\nstack backtrace:\n{backtrace}");
     }));
+}
+
+#[cfg(all(test, feature = "db-mssql"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_connection_to_a_closed_port_exits_as_transient() {
+        // Bound and dropped, so nothing listens on it.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("a free port")
+            .port();
+        let url = format!("mssql://u:p@127.0.0.1:{port}/db");
+        let mut conn = rpt_db_mssql::MssqlConn::connect(&url).expect("valid URL");
+        let err = RenderError::from(conn.ping().expect_err("nothing listens"));
+        assert_eq!(err.exit_code(), EXIT_TRANSIENT, "{}", full_chain(&err));
+    }
+
+    #[test]
+    fn other_failures_exit_as_plain_failures() {
+        let bad_url = rpt_db_mssql::MssqlConn::connect("mssql://h/db").expect_err("no user");
+        assert_eq!(RenderError::from(bad_url).exit_code(), EXIT_FAILURE);
+        assert_eq!(
+            RenderError::Params("x".to_string()).exit_code(),
+            EXIT_FAILURE
+        );
+    }
 }

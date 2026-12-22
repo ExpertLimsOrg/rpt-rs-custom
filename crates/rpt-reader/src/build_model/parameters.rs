@@ -1,5 +1,6 @@
 //! Parameter fields — PromptManager XML joined with the `0x007a` Contents detail records.
 
+use super::data_def::named_value;
 use super::row_of;
 use crate::codec::{Dialect, RecordNode};
 use crate::field_table::table::{Cell, Row};
@@ -39,6 +40,10 @@ pub(super) struct ParamRecord {
     /// entry. Such records are synthesized directly into a `ParameterField` by
     /// [`build_orphan_param`] rather than joined.
     pub(super) guid: Option<String>,
+    /// The parameter's own name: that of its `0x0071` definition, else the record's `name` field.
+    /// The latter can keep a name the parameter had before it was renamed, so it only stands in.
+    /// Empty where the record states neither.
+    pub(super) name: String,
     pub(super) prompt_text: String,
     pub(super) is_sp_param: bool,
     pub(super) is_optional: bool,
@@ -71,8 +76,19 @@ pub(super) fn parse_param_record(node: &RecordNode, logical: &[u8]) -> ParamReco
     // of the stored default; a parameter typed into by hand allows both.
     let dynamic = row.u("dynamic_values") != 0;
     let id = row.text("id");
+    let definition_name = node
+        .children
+        .iter()
+        .find(|c| c.rtype == ft::NAMED_VALUE.rtype)
+        .map(|c| named_value(c, logical).name)
+        .unwrap_or_default();
     ParamRecord {
         guid: (!id.is_empty()).then(|| id.to_owned()),
+        name: if definition_name.is_empty() {
+            row.text("name").to_owned()
+        } else {
+            definition_name
+        },
         prompt_text: row.text("prompt_text").to_owned(),
         is_sp_param: row.u("parameter_type") == STORED_PROCEDURE_PARAMETER,
         is_optional: row.u("optional_prompt") != 0,
@@ -109,13 +125,18 @@ fn value_kind_from_code(code: u32) -> ParameterValueKind {
 }
 
 /// Synthesize a `ParameterField` from a `0x007a` record with no identity (a parameter referenced
-/// only by a formula, absent from the PromptManager). Its Name and PromptText are the record's
-/// prompt text; the value kind comes from the value type the record states; the flag attributes are
+/// only by a formula, absent from the PromptManager — every parameter of a Crystal 10 file, which has no
+/// PromptManager). Its Name is the record's own name, or its prompt text where it has none; the
+/// PromptText is the record's prompt text, if any; the value kind comes from the value type the record states; the flag attributes are
 /// the ones already decoded from the record. Initial/current value lists are empty (there is no
 /// PromptManager entry or `ReportParametersStream` join). Returns `None` if the record carries no
 /// usable name.
 pub(super) fn build_orphan_param(rec: &ParamRecord) -> Option<FieldDef> {
-    let name = rec.prompt_text.clone();
+    let name = if rec.name.is_empty() {
+        rec.prompt_text.clone()
+    } else {
+        rec.name.clone()
+    };
     if name.is_empty() {
         return None;
     }
@@ -124,7 +145,7 @@ pub(super) fn build_orphan_param(rec: &ParamRecord) -> Option<FieldDef> {
         kind: FieldKindData::Parameter(Box::new(ParameterField {
             value_kind,
             parameter_type: crate::model::ParameterType::ReportParameter,
-            prompt_text: Some(name.clone()),
+            prompt_text: (!rec.prompt_text.is_empty()).then(|| rec.prompt_text.clone()),
             show_on_panel: false,
             editable_on_panel: false,
             optional_prompt: rec.is_optional,
@@ -643,6 +664,93 @@ mod tests {
         // A value near a whole number keeps the digits that make it near one rather than becoming it.
         assert_eq!(number_literal(9.999_999_999), "9.999999999");
         assert_eq!(number_literal(-0.5), "-0.5");
+    }
+
+    /// A Crystal 10 record: no identity, no prompt text, the name in its `0x0071` definition and,
+    /// in the `name` field of its tail, possibly the name it had before being renamed.
+    fn crystal_10_record(definition: &[u8], stale: &[u8], value_type: u8) -> (Vec<u8>, RecordNode) {
+        let mut logical = vec![0u8; 8];
+        logical[0] = crate::build_model::enhanced_header_byte(ft::PARAMETER_RECORD.rtype, 0);
+        let child_start = logical.len();
+        logical.extend_from_slice(&lp(definition));
+        logical.extend_from_slice(&[value_type, 0x00, 0x00]); // value type, narrow length
+        logical.extend_from_slice(&lp(b""));
+        let child_end = logical.len();
+        logical.extend_from_slice(&[0x00, 0x00]); // parameter index
+        logical.extend_from_slice(&lp(b"")); // prompt text
+        logical.extend_from_slice(&[0x00, 0x00]); // _u0
+        logical.extend_from_slice(&lp(b"")); // no field reference
+        logical.extend_from_slice(&[0x00, 0xff, 0xff]);
+        logical.push(value_type);
+        logical.extend_from_slice(&[0x00, 0x00]); // value count
+        logical.extend_from_slice(&[0x00, 0x00]); // no bounds
+        logical.extend_from_slice(&[0u8; 16]);
+        logical.extend_from_slice(&lp(b"")); // edit mask
+        logical.extend_from_slice(&[0u8; 32]); // the four date/time bounds pairs
+        logical.push(0x00); // parameter type
+        logical.extend_from_slice(&[0u8; 12]); // _u1 … _u4
+        logical.extend_from_slice(&[0u8; 4]); // _u5, _u6
+        logical.extend_from_slice(&lp(stale)); // name
+        let end = logical.len();
+        let node = |rtype, schema, offset, content_start, content_end, children| RecordNode {
+            rtype,
+            schema,
+            offset,
+            content_start,
+            content_end,
+            mask: 0,
+            children,
+        };
+        let child = node(
+            0x0071,
+            0x0700,
+            child_start,
+            child_start,
+            child_end,
+            Vec::new(),
+        );
+        let record = node(
+            ft::PARAMETER_RECORD.rtype,
+            0x0701,
+            0,
+            child_start,
+            end,
+            vec![child],
+        );
+        (logical, record)
+    }
+
+    #[test]
+    fn a_parameter_without_identity_is_named_by_its_definition() {
+        for (definition, stale, code, name, value_type) in [
+            (
+                "P_Copia",
+                "P_TipoInforme",
+                6,
+                "P_Copia",
+                FieldValueType::Number,
+            ),
+            (
+                "P_Provisional",
+                "",
+                6,
+                "P_Provisional",
+                FieldValueType::Number,
+            ),
+            ("P_Fecha", "", 9, "P_Fecha", FieldValueType::Date),
+            ("P_Texto", "", 11, "P_Texto", FieldValueType::String),
+            ("", "P_Antiguo", 8, "P_Antiguo", FieldValueType::Boolean),
+        ] {
+            let (logical, node) = crystal_10_record(definition.as_bytes(), stale.as_bytes(), code);
+            let rec = parse_param_record(&node, &logical);
+            let fd = build_orphan_param(&rec).expect(name);
+            assert_eq!(fd.name, name);
+            assert_eq!(fd.value_type, value_type);
+            let FieldKindData::Parameter(p) = &fd.kind else {
+                panic!("expected a parameter field");
+            };
+            assert_eq!(p.prompt_text, None, "the record states no prompt text");
+        }
     }
 
     #[test]

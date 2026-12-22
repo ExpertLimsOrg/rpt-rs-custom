@@ -16,6 +16,7 @@
 //! ## Flags
 //! - `--saved` / `--db` (mutually exclusive) — datasource selection; default (neither) is the
 //!   report's saved data if present, else empty (only static bands render).
+//! - `--strict` — with `--db`, a failed subreport query fails the render and no PDF is written.
 //! - `--list-fonts` — print the font library a render would use (face count, origins, searched
 //!   directories, generic mappings) and exit; needs no report. `-v` lists every face with its path.
 //! - `--list-sources` — print the report's live data sources and the exact env var to set for each,
@@ -162,6 +163,9 @@ DATASOURCE (default: the report's saved data if present, else empty):
                            backend.
         --list-sources     print the report's live data sources and the exact env var to set for
                            each, then exit (no render). Use this to discover what `--db` needs.
+        --strict           with --db, fail if any subreport's query fails: the error is reported and
+                           no PDF is written. Without it the subreport is rendered from its saved
+                           data (or empty) with a warning, and the exit code is 0.
         --list-fonts       print the font library a render would use — how many faces, where they
                            came from, which directories were searched, and what the sans-serif /
                            serif / monospace generics resolve to — then exit. Needs no <file.rpt>.
@@ -186,6 +190,7 @@ LINKS (reports that store no table links; see also --links-check):
 PARAMETERS:
     -p, --param Name=Value report parameter (see `rpt inputs <file>`). Repeatable; repeat the same
                            name for a multi-value parameter. Values are coerced to the declared type.
+                           An empty value for a parameter that is not text counts as not supplied.
 
 LOCALE:
         --locale <tag>     locale for date/number formatting (e.g. en-US, de-DE). Default: the host
@@ -261,6 +266,14 @@ LOGGING:
     -q, --quiet            quiet: errors only
     -h, --help             show this help and exit
     -V, --version          show the version and exit
+
+EXIT CODES:
+    0   the PDF was written (warnings included), or an informational command succeeded
+    1   the render failed: unreadable report, rejected login, invalid SQL, missing table, bad
+        parameter value, unwritable output, ...
+    2   wrong usage of the command line
+    3   the database failed in a passing way (cannot connect, connection lost, deadlock): the same
+        command may succeed if retried
 
 EXAMPLES:
     # Render the report's saved data to a PDF
@@ -480,6 +493,9 @@ struct Cli {
 
     /// `--list-sources`: print the report's live data sources + the env var to set for each, then exit.
     list_sources: bool,
+    /// `--strict`: a failed subreport query fails the render instead of being warned about.
+    #[cfg_attr(not(feature = "db"), allow(dead_code))]
+    strict: bool,
     /// `--system-fonts`: take both halves of the font stack (layout metrics + embedded faces) from the
     /// host's installed library instead of the bundled faces.
     system_fonts: bool,
@@ -685,7 +701,7 @@ fn main() -> ExitCode {
             if let Some(hint) = err.hint() {
                 log.error(hint);
             }
-            ExitCode::from(1)
+            ExitCode::from(err.exit_code())
         }
     }
 }
@@ -696,6 +712,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Cli>, String>
     let mut mode_saved = false;
     let mut mode_db = false;
     let mut list_sources = false;
+    let mut strict = false;
     let mut list_fonts = false;
     let mut params: Vec<(String, String)> = Vec::new();
     let mut locale: Option<String> = None;
@@ -732,6 +749,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Cli>, String>
             "--saved" => mode_saved = true,
             "--db" => mode_db = true,
             "--list-sources" => list_sources = true,
+            "--strict" => strict = true,
             "--list-fonts" => list_fonts = true,
             "-p" | "--param" => {
                 let p = take("--param")?;
@@ -832,6 +850,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Cli>, String>
         output,
         level,
         list_sources,
+        strict,
         system_fonts,
         conformance,
         tagged,
@@ -979,16 +998,21 @@ fn run(cli: &Cli, log: &Log) -> Result<(), RenderError> {
     #[cfg(feature = "db")]
     let scope_data: Option<&dyn rpt_render::ScopeData> = match &rows.resolver {
         Some(r) => {
-            live_scope = datasource::LiveScopeData {
+            live_scope = Some(datasource::LiveScopeData {
                 resolver: r,
                 log,
                 params: &dataset.params,
                 report_label: &rows.report_label,
                 cache: Default::default(),
-            };
-            Some(&live_scope)
+                strict: cli.strict,
+                failure: Default::default(),
+            });
+            live_scope.as_ref().map(|s| s as &dyn rpt_render::ScopeData)
         }
-        None => None,
+        None => {
+            live_scope = None;
+            None
+        }
     };
     #[cfg(not(feature = "db"))]
     let scope_data: Option<&dyn rpt_render::ScopeData> = None;
@@ -1011,6 +1035,16 @@ fn run(cli: &Cli, log: &Log) -> Result<(), RenderError> {
     // Surface every pipeline diagnostic — the data pipeline's (built above, so they are not in
     // `doc.diagnostics`) followed by layout/render's — into the CLI's channels and summary count.
     report_diagnostics(data_diagnostics.iter().chain(&doc.diagnostics), log);
+
+    // Subreports are queried during layout, so their failures are only known now — before writing.
+    #[cfg(feature = "db")]
+    if let Some(err) = live_scope
+        .as_ref()
+        .filter(|s| s.strict)
+        .and_then(|s| s.failure.take())
+    {
+        return Err(err);
+    }
 
     output::write_output(&dest, &doc, &cli.pdf_options(semantics), log)?;
 

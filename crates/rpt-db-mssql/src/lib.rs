@@ -44,6 +44,48 @@ impl std::error::Error for MssqlError {
     }
 }
 
+impl MssqlError {
+    /// Whether the failure is a passing one — no connection, a broken one, or the server asking for
+    /// the statement to be run again — so that the same request may well succeed later. A rejected
+    /// login, invalid SQL, a missing table and the like are not.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        is_connection_failure(&self.0)
+            || self
+                .0
+                .code()
+                .is_some_and(|c| TRANSIENT_SERVER_ERRORS.contains(&c))
+    }
+}
+
+/// SQL Server error numbers that report a passing condition.
+const TRANSIENT_SERVER_ERRORS: &[u32] = &[
+    596,  // session killed
+    1205, // deadlock victim
+    1222, // lock request timeout
+    3960, // snapshot isolation update conflict
+    6005, // shutdown in progress
+    // Azure SQL: service busy, reconfiguring or out of resources for now.
+    10928, 10929, 40197, 40501, 40613, 49918, 49919, 49920,
+];
+
+/// Whether the connection itself failed (refused, reset, timed out, closed).
+fn is_connection_failure(e: &tiberius::error::Error) -> bool {
+    matches!(e, tiberius::error::Error::Io { .. })
+}
+
+/// Run `attempt`, and once more if it lost a connection that was already open before it (`reused`):
+/// the server or the network may have dropped it while idle.
+fn retry_stale<T>(
+    reused: bool,
+    mut attempt: impl FnMut() -> Result<T, MssqlError>,
+) -> Result<T, MssqlError> {
+    match attempt() {
+        Err(e) if reused && is_connection_failure(&e.0) => attempt(),
+        result => result,
+    }
+}
+
 impl From<tiberius::error::Error> for MssqlError {
     fn from(e: tiberius::error::Error) -> Self {
         MssqlError(e)
@@ -85,28 +127,29 @@ struct ParsedUrl {
     encryption: Option<EncryptionLevel>,
 }
 
-fn parse_mssql_url(raw: &str) -> Result<ParsedUrl, String> {
-    let u = Url::parse(raw).map_err(|e| format!("invalid URL: {e}"))?;
+fn parse_mssql_url(raw: &str) -> Result<ParsedUrl, tiberius::error::Error> {
+    let invalid = |msg: String| tiberius::error::Error::Conversion(msg.into());
+    let u = Url::parse(raw).map_err(|e| invalid(format!("invalid URL: {e}")))?;
     let scheme = u.scheme();
     if !matches!(scheme, "mssql" | "sqlserver") {
-        return Err(format!(
+        return Err(invalid(format!(
             "expected mssql:// or sqlserver:// URL, got scheme {scheme:?}"
-        ));
+        )));
     }
     let host = u
         .host_str()
-        .ok_or_else(|| "URL missing host".to_string())?
+        .ok_or_else(|| invalid("URL missing host".to_string()))?
         .to_string();
     let explicit_port = u.port();
     let database = u.path().trim_start_matches('/').to_string();
     if database.is_empty() {
-        return Err(
+        return Err(invalid(
             "URL path must name the database (e.g. mssql://user:pass@host/dbname)".into(),
-        );
+        ));
     }
     let user = u.username();
     if user.is_empty() {
-        return Err("URL must include a username (before @)".into());
+        return Err(invalid("URL must include a username (before @)".into()));
     }
     let user = percent_decode_str(user).decode_utf8_lossy().into_owned();
     let password = u
@@ -137,11 +180,11 @@ fn parse_mssql_url(raw: &str) -> Result<ParsedUrl, String> {
             .as_deref()
             .is_some_and(|i| !i.trim().is_empty())
     {
-        return Err(
+        return Err(invalid(
             "mssql URL: do not combine an explicit host port with ?instance= — remove the port \
              and let SQL Browser resolve it, or remove ?instance= and set the instance's TCP port"
                 .into(),
-        );
+        ));
     }
     let port = match (explicit_port, instance.as_deref()) {
         (Some(p), _) => p,
@@ -200,7 +243,10 @@ async fn connect_client(config: &Config) -> Result<Session, MssqlError> {
     let addr = config.get_addr();
     let tcp = TcpStream::connect(addr)
         .await
-        .map_err(|e| tiberius::error::Error::Conversion(format!("TCP connect: {e}").into()))?;
+        .map_err(|e| tiberius::error::Error::Io {
+            kind: e.kind(),
+            message: format!("TCP connect: {e}"),
+        })?;
     tcp.set_nodelay(true).ok();
     Client::connect(config.clone(), tcp.compat())
         .await
@@ -287,7 +333,8 @@ fn restore_blobs(
 /// An open SQL Server handle: [`ping`](Self::ping) then [`run`](Self::run).
 ///
 /// One TCP + TDS session is opened on first use and reused. A failed operation discards it, so the
-/// next one reconnects.
+/// next one reconnects; if a reused session turns out to have lost its connection, the operation
+/// (only ever a read) is repeated once on a new one.
 pub struct MssqlConn {
     session: Option<Session>,
     rt: tokio::runtime::Runtime,
@@ -308,9 +355,7 @@ impl MssqlConn {
     ///
     /// [`DbError::Connect`] if the URL is invalid or the async runtime cannot start.
     pub fn connect(url: &str) -> Result<MssqlConn, DbError> {
-        let parsed = parse_mssql_url(url).map_err(|msg| {
-            DbError::connect(MssqlError(tiberius::error::Error::Conversion(msg.into())))
-        })?;
+        let parsed = parse_mssql_url(url).map_err(|e| DbError::connect(MssqlError(e)))?;
         let config = make_config(&parsed);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -330,6 +375,10 @@ impl MssqlConn {
     /// Send `sql` over the session, opening one if needed, and return the rows of every result set
     /// (told apart by [`tiberius::Row::result_index`]).
     fn query(&mut self, sql: &str) -> Result<Vec<tiberius::Row>, MssqlError> {
+        retry_stale(self.session.is_some(), || self.query_once(sql))
+    }
+
+    fn query_once(&mut self, sql: &str) -> Result<Vec<tiberius::Row>, MssqlError> {
         // Taken out, and put back only on success: a session that failed is never reused.
         let session = self.session.take();
         let config = &self.config;
@@ -516,14 +565,17 @@ mod tests {
 
     #[test]
     fn explicit_port_and_instance_query_is_rejected() {
-        let err =
-            parse_mssql_url("mssql://u:p@localhost:49268/db?instance=SQLEXPRESS").unwrap_err();
+        let err = parse_mssql_url("mssql://u:p@localhost:49268/db?instance=SQLEXPRESS")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("explicit host port"), "{err}");
     }
 
     #[test]
     fn empty_instance_in_query_is_rejected() {
-        let err = parse_mssql_url("mssql://u:p@h/db?instance=").unwrap_err();
+        let err = parse_mssql_url("mssql://u:p@h/db?instance=")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("empty"), "{err}");
     }
 
@@ -573,6 +625,66 @@ mod tests {
     fn blob_map_skips_null_and_rejects_a_value_without_hash() {
         assert!(blob_map([(None, None)]).unwrap().is_empty());
         assert!(blob_map([(None, Some(Vec::new()))]).is_none());
+    }
+
+    fn io_error() -> MssqlError {
+        MssqlError(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into())
+    }
+
+    #[test]
+    fn connection_failures_are_transient_and_the_rest_are_not() {
+        use tiberius::error::Error;
+        assert!(io_error().is_transient());
+        for permanent in [
+            Error::Conversion("bad value".into()),
+            Error::Protocol("bad token".into()),
+            Error::Tls("certificate rejected".into()),
+        ] {
+            assert!(!MssqlError(permanent).is_transient());
+        }
+        // A server error cannot be built outside the driver, so the list is checked directly:
+        // deadlock victim is in; login failed, syntax error and invalid object name are out.
+        assert!(TRANSIENT_SERVER_ERRORS.contains(&1205));
+        for code in [18456, 102, 208, 207] {
+            assert!(!TRANSIENT_SERVER_ERRORS.contains(&code));
+        }
+    }
+
+    #[test]
+    fn an_invalid_url_is_not_transient() {
+        let DbError::Connect { source, .. } = MssqlConn::connect("mssql://h/db").unwrap_err()
+        else {
+            panic!("expected a connect error");
+        };
+        assert!(!source.is_transient());
+    }
+
+    #[test]
+    fn only_a_reused_session_that_lost_its_connection_is_retried_and_only_once() {
+        let attempts = |reused, fail: fn() -> MssqlError| {
+            let mut n = 0;
+            let result: Result<(), _> = retry_stale(reused, || {
+                n += 1;
+                Err(fail())
+            });
+            assert!(result.is_err());
+            n
+        };
+        let sql_error = || MssqlError(tiberius::error::Error::Conversion("x".into()));
+        assert_eq!(attempts(true, io_error), 2);
+        assert_eq!(attempts(false, io_error), 1);
+        assert_eq!(attempts(true, sql_error), 1);
+
+        let mut n = 0;
+        let recovered = retry_stale(true, || {
+            n += 1;
+            if n == 1 {
+                Err(io_error())
+            } else {
+                Ok(n)
+            }
+        });
+        assert_eq!(recovered.unwrap(), 2);
     }
 
     #[test]

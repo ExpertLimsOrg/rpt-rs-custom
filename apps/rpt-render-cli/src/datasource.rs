@@ -783,7 +783,8 @@ impl rpt_data::RowSource for CachedRows {
 
 /// A [`ScopeData`](rpt_data::ScopeData) that fetches each subreport scope's rows from its own live
 /// connection, so subreports render live like the main report. A fetch failure warns and falls back
-/// to the subreport's saved data rather than aborting the whole render.
+/// to the subreport's saved data rather than aborting the whole render; the first one is kept in
+/// [`failure`](LiveScopeData::failure) for `--strict` to fail on.
 ///
 /// The layout engine calls [`rows_for`](rpt_data::ScopeData::rows_for) once per subreport *instance*
 /// (an inline subreport in a group repeats for every group row), and each call would otherwise issue
@@ -803,6 +804,10 @@ pub struct LiveScopeData<'a> {
     /// issue the identical query share one round-trip. Interior-mutable because `rows_for` takes
     /// `&self`; single-threaded with the render, so a `RefCell` suffices.
     pub cache: std::cell::RefCell<std::collections::HashMap<u64, CachedRows>>,
+    /// `--strict`: the render is discarded after a failure, so no further query is worth sending.
+    pub strict: bool,
+    /// The first subreport fetch that failed.
+    pub failure: std::cell::RefCell<Option<RenderError>>,
 }
 
 #[cfg(feature = "db")]
@@ -812,6 +817,9 @@ impl rpt_data::ScopeData for LiveScopeData<'_> {
         report: &Report,
         scope_params: &rpt_data::Parameters,
     ) -> Option<Box<dyn rpt_data::RowSource>> {
+        if self.strict && self.failure.borrow().is_some() {
+            return None;
+        }
         // Only fetch scopes that actually have live tables; others keep their saved data.
         let server_key = scope_server_key(&report.database)?;
         let selection = report
@@ -878,6 +886,7 @@ impl rpt_data::ScopeData for LiveScopeData<'_> {
                     Comp::Data,
                     format!("subreport datasource unavailable ({e}); using saved data"),
                 );
+                self.failure.borrow_mut().get_or_insert(e);
                 None
             }
         }
@@ -956,6 +965,51 @@ mod tests {
     fn credential_sources_excludes_field_definitions() {
         let sources = enumerate(&report_with(&[conn("", "", "Field Definitions Only")]));
         assert!(credential_sources(&sources).is_empty());
+    }
+
+    #[cfg(feature = "db-sqlite")]
+    #[test]
+    fn a_failed_subreport_fetch_is_kept_with_its_message_and_hint() {
+        use rpt_data::ScopeData;
+        let mut report = report_with(&[conn("db1", "app", "SQLite")]);
+        report.database.tables[0].data_fields = vec![rpt_reader::model::DbFieldDef {
+            name: "id".into(),
+            ..Default::default()
+        }];
+        report.database.tables[0].name = "missing_table".into();
+        report.database.tables[0].alias = "missing_table".into();
+        // The fetch is pruned to the columns the report uses.
+        report.data_definition.record_selection =
+            Some(rpt_reader::model::Formula("{missing_table.id} > 0".into()));
+        let resolver = Resolver {
+            by_server: [(
+                "db1".to_string(),
+                (Driver::Sqlite, "sqlite::memory:".to_string()),
+            )]
+            .into(),
+            #[cfg(feature = "db-mssql")]
+            mssql: Default::default(),
+        };
+        let log = crate::applog::Log::new(crate::applog::Level::Quiet);
+        let params = rpt_data::Parameters::new();
+        let scope = LiveScopeData {
+            resolver: &resolver,
+            log: &log,
+            params: &params,
+            report_label: "t.rpt",
+            cache: Default::default(),
+            strict: true,
+            failure: Default::default(),
+        };
+        assert!(scope.rows_for_with_params(&report, &params).is_none());
+        let failure = scope.failure.take().expect("the failure is kept");
+        assert!(
+            crate::error::full_chain(&failure).contains("missing_table"),
+            "{}",
+            crate::error::full_chain(&failure)
+        );
+        assert!(failure.hint().is_some_and(|h| h.contains("statement:")));
+        assert_eq!(failure.exit_code(), crate::error::EXIT_FAILURE);
     }
 
     #[cfg(feature = "db")]
