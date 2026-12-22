@@ -204,16 +204,17 @@ pub(crate) fn build_report(
     // GUID-less parameters (used only in a formula, absent from the PromptManager) are synthesized
     // directly. Skip any whose name was already emitted from the PromptManager, so a joined parameter
     // is never duplicated.
-    let existing_param_names: std::collections::HashSet<String> = report
+    // Crystal matches parameter names without regard to case.
+    let mut existing_param_names: std::collections::HashSet<String> = report
         .data_definition
         .field_definitions
         .iter()
         .filter(|f| matches!(&f.kind, FieldKindData::Parameter(_)))
-        .map(|f| f.name.clone())
+        .map(|f| f.name.to_lowercase())
         .collect();
     for rec in &orphan_params {
         if let Some(fd) = build_orphan_param(rec) {
-            if !existing_param_names.contains(&fd.name) {
+            if existing_param_names.insert(fd.name.to_lowercase()) {
                 report.data_definition.field_definitions.push(fd);
             }
         }

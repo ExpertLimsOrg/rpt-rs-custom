@@ -172,6 +172,8 @@ pub(crate) struct TextPlan {
     pub(crate) lines: Vec<LayoutLine>,
     pub(crate) color: Color,
     pub(crate) kind: ObjectKind,
+    /// The lines hold [`resolve::UNKNOWN_TOTAL_PAGES`] where a page total goes.
+    pub(crate) holds_unknown_total: bool,
     /// Set when the field asks for one currency symbol per page: the amount and the currency spec,
     /// carried so [`currency::apply`] can blank the symbol without re-evaluating the field. A plan is
     /// pure data — a plan that is built and then discarded (a suppressed or blank band) records
@@ -292,16 +294,25 @@ fn group_area_key(name: &str, token: &str) -> String {
     name.replacen(token, "", 1)
 }
 
+/// Whether a [`group_area_key`] comes from the designer's automatic `Group…AreaN` name. Its number
+/// follows the order in which the areas were created, so it does not pair a header with its footer.
+fn is_numbered_area_key(key: &str) -> bool {
+    key.strip_prefix("GroupArea")
+        .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
+}
+
 /// Order group footers by group level (0 = outermost), pairing each footer to the header level that
 /// shares its [`group_area_key`]. This is robust to whatever order the file/decoder presents footers
-/// in. When the names don't pair up cleanly (an unmatched footer, or a mismatched count), fall back
-/// to the canonical assumption that footers are stored innermost-first and reverse them.
+/// in. When the names don't pair up cleanly (an unmatched footer, or a mismatched count) or carry
+/// only the designer's numbering, fall back to the canonical assumption that footers are stored
+/// innermost-first and reverse them.
 fn order_group_footers<T: Clone>(
     header_keys: &[String],
     footer_entries: Vec<(String, T)>,
 ) -> Vec<T> {
     let mut placed: Vec<Option<T>> = (0..header_keys.len()).map(|_| None).collect();
-    let mut all_matched = footer_entries.len() == header_keys.len();
+    let mut all_matched = footer_entries.len() == header_keys.len()
+        && !header_keys.iter().all(|k| is_numbered_area_key(k));
     let mut fallback = Vec::with_capacity(footer_entries.len());
     for (key, sections) in footer_entries {
         fallback.push(sections.clone());
@@ -461,9 +472,11 @@ pub(crate) struct Formatter<'a> {
     /// trailing `NewPageAfter` doesn't leave a blank page at the end of the report).
     pending_page_break: bool,
     /// A `ResetPageNumberAfter` on a just-emitted section resets the page-number counter at the next
-    /// page top (so the following page prints as page 1). `PageNumber`/`PageNofM` honour the reset;
-    /// `TotalPageCount` stays the whole-document count (a per-reset-section total needs a second pass).
+    /// page top (so the following page prints as page 1). The page total is counted over the same
+    /// stretch of pages.
     pending_page_number_reset: bool,
+    /// The indices of the pages at which the page numbering restarted.
+    numbering_starts: Vec<usize>,
     /// Set while the Report Header is being emitted. The page header belongs *below* the report
     /// header, so no page a report header occupies carries one — including the continuation pages a
     /// tall subreport inside it flows onto (native behavior: the page header first prints on the
@@ -517,9 +530,8 @@ struct PageCountFixup {
     /// Index of the [`DrawOp::Text`] within that page's ops.
     op_index: usize,
     /// The page number the run displays (it honours any page-number reset, so only the total is
-    /// stale), and the provisional total it was rendered with.
+    /// stale).
     page_number: i64,
-    provisional_total: i64,
     /// What in the run has to be recomputed.
     kind: PageCountFixupKind,
 }
@@ -552,7 +564,10 @@ enum PageCountFixupKind {
     /// carries literal text and other references, so only this special's rendered fragment is
     /// substituted. Re-resolving the whole text object instead would re-evaluate its formulas, firing
     /// their `WhilePrintingRecords` side effects a second time.
-    Embedded(String),
+    Embedded {
+        placeholder: String,
+        format: Option<rpt_model::FieldFormat>,
+    },
 }
 
 /// One enclosing group's render-time state: its key, its condition field, and its computed summaries
@@ -651,6 +666,7 @@ impl<'a> Formatter<'a> {
             sections: RefCell::new(crate::sections::SectionMap::from_report(report)),
             pending_page_break: false,
             pending_page_number_reset: false,
+            numbering_starts: Vec::new(),
             in_report_header: false,
             next_instance_id: 0,
             pending_spans: Vec::new(),
@@ -802,12 +818,20 @@ impl<'a> Formatter<'a> {
         if self.page_count_fixups.is_empty() {
             return;
         }
-        let total = self.pages.len() as i64;
+        let pages = self.pages.len();
+        let starts = std::mem::take(&mut self.numbering_starts);
+        // The number of pages in the stretch of numbering that `page` belongs to.
+        let total_for = |page: usize| {
+            let start = starts.iter().rev().find(|&&s| s <= page).copied();
+            let end = starts.iter().find(|&&s| s > page).copied();
+            (end.unwrap_or(pages) - start.unwrap_or(0)) as i64
+        };
         let diag: DiagSink = RefCell::new(Vec::new());
         for fx in std::mem::take(&mut self.page_count_fixups) {
-            let at = |total_pages| ResolveState {
+            let total = total_for(fx.page_index);
+            let at = ResolveState {
                 page_number: fx.page_number,
-                total_pages,
+                total_pages: total,
                 ..ResolveState::default()
             };
             let Some(DrawOp::Text(run)) = self
@@ -819,22 +843,18 @@ impl<'a> Formatter<'a> {
             };
             let text = match &fx.kind {
                 PageCountFixupKind::Field(f) => {
-                    resolve::field_text(self.report, f, None, &at(total), &self.locale, &diag)
+                    resolve::field_text(self.report, f, None, &at, &self.locale, &diag)
                 }
-                // The embedded case substitutes the special's own rendering inside the run: the
-                // fragment it produced with the provisional total, replaced by the same rendering
-                // with the true one.
-                PageCountFixupKind::Embedded(placeholder) => {
-                    let render = |total_pages| {
-                        resolve::special_display(
-                            placeholder,
-                            self.report,
-                            &at(total_pages),
-                            &self.locale,
-                        )
+                // The embedded case puts the total where the run was laid out with the marker.
+                PageCountFixupKind::Embedded {
+                    placeholder,
+                    format,
+                } => {
+                    let shown = |total| {
+                        resolve::total_display(placeholder, format.as_ref(), total, &self.locale)
                     };
                     run.text
-                        .replacen(&render(fx.provisional_total), &render(total), 1)
+                        .replace(&shown(resolve::UNKNOWN_TOTAL_PAGES), &shown(total))
                 }
             };
             if let Some(m) = run.metrics.as_mut() {

@@ -197,12 +197,18 @@ impl Formatter<'_> {
         // them in object order. `height` is the band's grown height; the section's design height gates
         // a section-spanning box's growth (see `emit_object`).
         let design_height = section.height.0;
-        for boxes_first in [true, false] {
+        // The same goes for an opaque caption stored after a value it contains (a total bar).
+        let layer = |i: usize, obj: &ReportObject| match obj.kind {
+            ReportObjectKind::Box(_) => 0,
+            _ if backs_earlier_text(&section.objects[..i], obj) => 1,
+            _ => 2,
+        };
+        for pass in 0..3 {
             for (i, (obj, plan)) in section.objects.iter().zip(plans).enumerate() {
                 if Some(i) == skip {
                     continue;
                 }
-                if matches!(obj.kind, ReportObjectKind::Box(_)) != boxes_first {
+                if layer(i, obj) != pass {
                     continue;
                 }
                 if !matches!(obj.kind, ReportObjectKind::CrossTab(_))
@@ -355,6 +361,7 @@ impl Formatter<'_> {
             // Ops the last line emitted — one per tab-separated segment, so the page-total fixup
             // below can address every run the line produced.
             let mut emitted = 0;
+            let first_op = self.cur.ops.len();
             for (i, line) in plan.lines.iter().enumerate() {
                 // Fixed header/footer bands: drop wrapped overflow lines, but keep the first line even
                 // when its pitch exceeds the design box (native draws one clipped line).
@@ -405,27 +412,36 @@ impl Formatter<'_> {
             // known until the last page is laid out. Record the just-emitted single-line run
             // so the final count can be patched in (see `Formatter::resolve_page_totals`) —
             // whether the reference is the placed field object itself or one run of a text object.
-            if plan.lines.len() == 1 {
+            if plan.lines.len() == 1 || plan.holds_unknown_total {
                 let kinds: Vec<crate::PageCountFixupKind> = match &obj.kind {
                     ReportObjectKind::Field(f) if total_page_dependent(f) => {
                         vec![crate::PageCountFixupKind::Field(f.clone())]
                     }
-                    ReportObjectKind::Text(t) => total_page_dependent_runs(t)
-                        .map(|p| crate::PageCountFixupKind::Embedded(p.to_string()))
-                        .collect(),
+                    ReportObjectKind::Text(t) if plan.holds_unknown_total => {
+                        total_page_dependent_runs(t)
+                            .map(|r| crate::PageCountFixupKind::Embedded {
+                                placeholder: r.text.clone(),
+                                format: r.format.clone(),
+                            })
+                            .collect()
+                    }
                     _ => Vec::new(),
                 };
                 // A tabbed line splits into one run per segment and the reference sits in exactly one
                 // of them, so each gets a fixup — the substitution is a no-op in the others. An
                 // untabbed line emits one run, which is the common case.
                 let first = self.cur.ops.len() - emitted;
+                let from = if plan.holds_unknown_total {
+                    first_op
+                } else {
+                    first
+                };
                 for kind in kinds {
-                    for op_index in first..self.cur.ops.len() {
+                    for op_index in from..self.cur.ops.len() {
                         self.page_count_fixups.push(crate::PageCountFixup {
                             page_index: self.pages.len(),
                             op_index,
                             page_number: self.page_number,
-                            provisional_total: self.pages.len() as i64 + 1,
                             kind: kind.clone(),
                         });
                     }
@@ -434,7 +450,7 @@ impl Formatter<'_> {
                 // first is only decidable once page membership is final, so record the run and let
                 // the post-pagination pass blank the repeats (see `Formatter::resolve_currency_symbols`).
                 // A tabbed split is excluded — a formatted amount holds no tab, so `emitted` is 1.
-                if let (Some(mark), 1) = (&plan.currency, emitted) {
+                if let (Some(mark), 1, 1) = (&plan.currency, emitted, plan.lines.len()) {
                     self.currency_fixups.push(crate::CurrencyFixup {
                         page_index: self.pages.len(),
                         op_index: first,
@@ -1090,12 +1106,11 @@ impl Formatter<'_> {
         // the two reports disagree about is dropped rather than guessed (see `SectionMap`).
         self.sections.borrow_mut().merge(&sub_doc.sections);
 
-        // Map the subreport's printable origin (its margins) to box-local `0,0`. Flow mode paginates
+        // Draw-ops are already relative to the subreport's printable area (its own margins are a page
+        // origin, which a subreport does not have), so they are box-local as they come. Flow mode paginates
         // only on the subreport's own forced `NewPage` breaks (the body is unbounded), so it yields
         // one chunk per such break — the interior boundaries become forced parent page breaks. The
         // non-flow path (fixed / multi-column bands) takes only the first page.
-        let mx = sub_report.print_options.margins.left.0;
-        let my = sub_report.print_options.margins.top.0;
         if sub_doc.pages.is_empty() {
             return None;
         }
@@ -1106,7 +1121,7 @@ impl Formatter<'_> {
             .take(take)
             .enumerate()
             .map(|(pi, page)| {
-                let ops: Vec<DrawOp> = page.ops.iter().map(|op| op.translate(-mx, -my)).collect();
+                let ops: Vec<DrawOp> = page.ops.clone();
                 // Height = the deepest op bottom below the box top; a chunk shorter than the box keeps
                 // the box height so the band never shrinks.
                 let height = ops
@@ -1152,7 +1167,14 @@ impl Formatter<'_> {
         let mut filters = Vec::new();
         let row = host_row.or(self.subreport_host_row).or(self.current_row);
         for link in links {
-            let Some(value) = row.and_then(|r| r.get(strip_braces(&link.main_report_field))) else {
+            let main = strip_braces(&link.main_report_field);
+            // A report parameter as the main side is not a column of any row.
+            let value = if main.starts_with('?') {
+                self.dataset.params.get(&normalize_param_name(main))
+            } else {
+                row.and_then(|r| r.get(main))
+            };
+            let Some(value) = value else {
                 continue;
             };
             match &link.linked_parameter {
@@ -1551,20 +1573,42 @@ fn line_endpoints(rect: Rect) -> (rpt_pages::Point, rpt_pages::Point) {
     }
 }
 
+/// Whether `obj` is a filled text or field whose bounds wholly contain a text or field stored before
+/// it. Painting it in storage order would hide that text for good.
+fn backs_earlier_text(earlier: &[ReportObject], obj: &ReportObject) -> bool {
+    let is_text = |o: &ReportObject| {
+        matches!(
+            o.kind,
+            ReportObjectKind::Text(_) | ReportObjectKind::Field(_)
+        )
+    };
+    let holds = |b: &rpt_model::Rect| {
+        let a = &obj.bounds;
+        a.left.0 <= b.left.0
+            && a.top.0 <= b.top.0
+            && a.left.0 + a.width.0 >= b.left.0 + b.width.0
+            && a.top.0 + a.height.0 >= b.top.0 + b.height.0
+    };
+    is_text(obj)
+        && obj.border.background_color.is_some()
+        && earlier.iter().any(|o| is_text(o) && holds(&o.bounds))
+}
+
 /// Whether a field's value depends on the report's final page count — the `TotalPageCount` and
 /// `PageNofM` special fields, whose total is a forward reference resolved after pagination.
 fn total_page_dependent(f: &FieldObject) -> bool {
     f.ref_kind == FieldRefKind::Special && is_page_total(&f.data_source)
 }
 
-/// The placeholder text of every embedded run of `t` whose value depends on the final page count,
+/// Every embedded run of `t` whose value depends on the final page count,
 /// in document order — a text object can carry a `Page N of M` caption as one run among literals.
-fn total_page_dependent_runs(t: &rpt_model::TextObject) -> impl Iterator<Item = &str> {
+pub(crate) fn total_page_dependent_runs(
+    t: &rpt_model::TextObject,
+) -> impl Iterator<Item = &rpt_model::TextRun> {
     t.paragraphs
         .iter()
         .flat_map(|p| &p.runs)
         .filter(|r| r.field_ref.is_some() && is_page_total(&r.text))
-        .map(|r| r.text.as_str())
 }
 
 /// Whether a special field's reference names one of the page-total specials.

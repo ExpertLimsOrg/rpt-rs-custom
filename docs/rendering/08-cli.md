@@ -12,6 +12,7 @@ DATASOURCE (default: the report's saved data if present, else empty)
     --saved            use the report's embedded saved data
     --db               fetch rows live from the database URL(s) in the environment
     --list-sources     print the report's live sources + the env var to set for each, then exit
+    --strict           with --db, fail if a subreport's query fails, writing no PDF
     --list-fonts       print the font library a render would use, then exit (needs no <file.rpt>);
                        -v lists every face, --system-fonts lists the host's library instead
 
@@ -56,6 +57,10 @@ parameter's declared type. Repeat the same name to build a multi-value parameter
 ```sh
 rpt-render report.rpt -p AsOfDate=2026-01-31 -p Region=West -p Region=East -o out.pdf
 ```
+
+An empty value (`-p AsOfDate=`) for a declared parameter that is not text counts as not supplied: the parameter binds
+its stored value, or `Null`. For a text parameter it is the empty string. Any other value that does not parse as the
+declared type is an error.
 
 ## Selection
 
@@ -145,6 +150,23 @@ rpt-render report.rpt --list-sources
 # Render from a live database (URL from the environment), verbose
 RPT_DB_URL='postgres://user:pass@host:5432/dbname' rpt-render report.rpt --db -o out.pdf -v
 ```
+
+### Subreport failures (`--strict`)
+
+If a subreport's query fails, the render warns, uses the subreport's saved data (or leaves it empty) and exits `0`.
+With `--strict` the render fails instead: the driver's error and hint go to stderr and no PDF is written (a file
+already at the output path is left as it was). Formula warnings and undeclared parameters do not make `--strict` fail.
+
+## Exit codes
+
+| Code | Meaning |
+|------|---------|
+| `0`  | the PDF was written (warnings included), or an informational command succeeded |
+| `1`  | the render failed: unreadable report, rejected login, invalid SQL, missing table, bad parameter value, unwritable output, … |
+| `2`  | wrong usage of the command line |
+| `3`  | the database failed in a passing way (cannot connect, connection lost, deadlock): the same command may succeed if retried |
+
+On SQL Server, a query that loses a connection opened earlier in the render is repeated once on a new one.
 
 ## Archival output (`--pdfa`)
 

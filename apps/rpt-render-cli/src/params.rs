@@ -122,6 +122,15 @@ pub fn build(
                 (Vk::StringParameter, false)
             }
         };
+        // An empty value for a declared parameter that is not text counts as not supplied, so it
+        // binds its stored value or `Null` below.
+        let values: Vec<&String> = values
+            .iter()
+            .filter(|v| !v.is_empty() || def.is_none() || is_text(kind))
+            .collect();
+        if values.is_empty() {
+            continue;
+        }
         let coerced = values
             .iter()
             .map(|v| coerce(kind, v))
@@ -230,6 +239,19 @@ fn kind_name(kind: Vk) -> &'static str {
         Vk::StringParameter => "String",
         _ => "String",
     }
+}
+
+/// Whether [`coerce`] takes the kind's values verbatim, the empty string included.
+fn is_text(kind: Vk) -> bool {
+    !matches!(
+        kind,
+        Vk::NumberParameter
+            | Vk::CurrencyParameter
+            | Vk::BooleanParameter
+            | Vk::DateParameter
+            | Vk::TimeParameter
+            | Vk::DateTimeParameter
+    )
 }
 
 /// Coerce one string value to a [`Value`] of the parameter's declared kind.
@@ -489,5 +511,65 @@ mod suggestion_tests {
     #[test]
     fn no_declared_parameters_yields_no_suggestion() {
         assert_eq!(nearest("anything", &[]), None);
+    }
+}
+
+#[cfg(test)]
+mod empty_value_tests {
+    use super::{build, Value, Vk};
+    use crate::applog::{Level, Log};
+    use rpt_reader::model::{FieldDef, FieldKindData, ParameterField, Report};
+
+    fn report(parameters: &[(&str, Vk)]) -> Report {
+        let mut report = Report::default();
+        report.data_definition.field_definitions = parameters
+            .iter()
+            .map(|(name, value_kind)| FieldDef {
+                name: (*name).to_string(),
+                kind: FieldKindData::Parameter(Box::new(ParameterField {
+                    value_kind: *value_kind,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+            .collect();
+        report
+    }
+
+    fn pairs(raw: &[(&str, &str)]) -> Vec<(String, String)> {
+        raw.iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn an_empty_value_is_not_supplied_unless_the_parameter_is_text() {
+        let report = report(&[
+            ("P_Num", Vk::NumberParameter),
+            ("P_Fecha", Vk::DateParameter),
+            ("P_Flag", Vk::BooleanParameter),
+            ("P_Texto", Vk::StringParameter),
+        ]);
+        let raw = pairs(&[
+            ("P_Num", ""),
+            ("P_Fecha", ""),
+            ("P_Flag", ""),
+            ("P_Texto", ""),
+        ]);
+        let (params, resolved) = build(&report, &raw, &Log::new(Level::Quiet)).unwrap();
+        for name in ["p_num", "p_fecha", "p_flag"] {
+            assert_eq!(params[name], Value::Null, "{name}");
+        }
+        assert_eq!(params["p_texto"], Value::Str(String::new()));
+        assert_eq!(resolved.len(), 1);
+    }
+
+    #[test]
+    fn a_non_empty_invalid_value_is_still_an_error() {
+        let report = report(&[("P_Num", Vk::NumberParameter)]);
+        for bad in ["x", " "] {
+            let raw = pairs(&[("P_Num", bad)]);
+            assert!(build(&report, &raw, &Log::new(Level::Quiet)).is_err());
+        }
     }
 }

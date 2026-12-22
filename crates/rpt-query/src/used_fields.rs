@@ -321,7 +321,7 @@ pub fn prune_database(database: &Database, used: &HashSet<String>) -> Database {
             t.data_fields
                 .iter()
                 .enumerate()
-                .filter(|(_, f)| field_is_used(t, f, used))
+                .filter(|(_, f)| field_is_used(database, t, f, used))
                 .map(|(i, _)| i)
                 .collect()
         })
@@ -372,14 +372,31 @@ pub fn prune_database(database: &Database, used: &HashSet<String>) -> Database {
 /// forms (`long_name`, `alias.field`, `name.field`) — the way fields are named in formulas/bindings.
 /// Qualified-only matching is intentional: a bare column name (e.g. `id`) is shared across tables, so
 /// matching it would keep every same-named column's table.
-fn field_is_used(table: &Table, f: &rpt_model::DbFieldDef, used: &HashSet<String>) -> bool {
-    let hit = |k: String| used.contains(&k.to_ascii_lowercase());
+///
+/// A qualifier that is **another** table's alias belongs to that table alone: with the aliases
+/// `Limits` and `Law` both over the physical table `Limits`, `{Limits.id}` must not also keep `Law`,
+/// whose extra join would multiply the rows.
+fn field_is_used(
+    database: &Database,
+    table: &Table,
+    f: &rpt_model::DbFieldDef,
+    used: &HashSet<String>,
+) -> bool {
+    let hit = |k: &str| used.contains(&k.to_ascii_lowercase());
+    let owns = |qualifier: &str| {
+        table.alias.eq_ignore_ascii_case(qualifier)
+            || !database
+                .tables
+                .iter()
+                .any(|t| t.alias.eq_ignore_ascii_case(qualifier))
+    };
     if let Some(ln) = &f.long_name {
-        if hit(ln.clone()) {
+        if hit(ln) && ln.rsplit_once('.').is_none_or(|(q, _)| owns(q)) {
             return true;
         }
     }
-    hit(format!("{}.{}", table.alias, f.name)) || hit(format!("{}.{}", table.name, f.name))
+    hit(&format!("{}.{}", table.alias, f.name))
+        || (owns(&table.name) && hit(&format!("{}.{}", table.name, f.name)))
 }
 
 /// The set of table indices to include: every seed table, plus tables that lie on a link path
@@ -782,5 +799,74 @@ mod tests {
             used.contains("orders.partner_id"),
             "link field not collected: {used:?}"
         );
+    }
+
+    /// `alias` over the physical table `name`, with `long_name`s qualified by `name`.
+    fn aliased(name: &str, alias: &str, fields: &[&str]) -> Table {
+        Table {
+            alias: alias.into(),
+            ..tbl(name, fields)
+        }
+    }
+
+    /// `main` joined to two aliases of the physical table `limits`.
+    fn twin_alias_db() -> Database {
+        Database {
+            tables: vec![
+                tbl("main", &["id", "v"]),
+                aliased("limits", "Limits", &["id", "law_id"]),
+                aliased("limits", "Law", &["id", "law_id"]),
+            ],
+            links: vec![link("main", "Limits"), link("main", "Law")],
+        }
+    }
+
+    #[test]
+    fn unreferenced_alias_of_a_used_table_is_pruned_with_its_link() {
+        let r = report(twin_alias_db(), vec![field_obj("{LIMITS.law_id}")], &[]);
+        let pruned = prune_database(&r.database, &used_database_fields(&r));
+        let kept: Vec<&str> = pruned.tables.iter().map(|t| t.alias.as_str()).collect();
+        assert_eq!(kept, vec!["Limits"]);
+        assert!(pruned.links.is_empty(), "links: {:?}", pruned.links);
+    }
+
+    #[test]
+    fn both_referenced_aliases_keep_only_their_own_columns() {
+        let r = report(
+            twin_alias_db(),
+            vec![field_obj("{Limits.id}"), field_obj("{Law.law_id}")],
+            &[],
+        );
+        let pruned = prune_database(&r.database, &used_database_fields(&r));
+        let columns: Vec<(&str, Vec<&str>)> = pruned
+            .tables
+            .iter()
+            .map(|t| {
+                let fields = t.data_fields.iter().map(|f| f.name.as_str()).collect();
+                (t.alias.as_str(), fields)
+            })
+            .collect();
+        // `main` stays as the connector between the two, projecting nothing.
+        assert_eq!(
+            columns,
+            vec![
+                ("main", vec![]),
+                ("Limits", vec!["id"]),
+                ("Law", vec!["law_id"]),
+            ]
+        );
+        assert_eq!(pruned.links.len(), 2);
+    }
+
+    #[test]
+    fn reference_by_table_name_keeps_the_only_alias() {
+        let db = Database {
+            tables: vec![aliased("staff", "validator", &["id", "signature"])],
+            links: vec![],
+        };
+        let r = report(db, vec![field_obj("{Staff.signature}")], &[]);
+        let pruned = prune_database(&r.database, &used_database_fields(&r));
+        assert_eq!(pruned.tables[0].data_fields.len(), 1);
+        assert_eq!(pruned.tables[0].data_fields[0].name, "signature");
     }
 }

@@ -2,6 +2,7 @@
 
 use std::net::UdpSocket;
 use std::time::Duration;
+use tiberius::error::Error;
 
 const BROWSER_PORT: u16 = 1434;
 const CLNT_UCAST_INST: u8 = 0x04;
@@ -62,30 +63,41 @@ fn browser_response_text(body: &[u8]) -> String {
 }
 
 /// Ask the SQL Browser on `host` which TCP port serves `instance`.
-pub(crate) fn resolve_tcp_port(host: &str, instance: &str) -> Result<u16, String> {
+pub(crate) fn resolve_tcp_port(host: &str, instance: &str) -> Result<u16, Error> {
     let instance = instance.trim();
     if instance.is_empty() {
-        return Err("instance query parameter must not be empty".into());
+        return Err(Error::Conversion(
+            "instance query parameter must not be empty".into(),
+        ));
     }
-    let socket =
-        UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("UDP bind for SQL Browser: {e}"))?;
+    // A socket failure is a connection failure; keep it typed as one.
+    let io = |what: String| {
+        move |e: std::io::Error| Error::Io {
+            kind: e.kind(),
+            message: format!("{what}: {e}"),
+        }
+    };
+    let socket = UdpSocket::bind("0.0.0.0:0").map_err(io("UDP bind for SQL Browser".into()))?;
     socket
         .set_read_timeout(Some(Duration::from_secs(3)))
-        .map_err(|e| format!("UDP timeout for SQL Browser: {e}"))?;
+        .map_err(io("UDP timeout for SQL Browser".into()))?;
     let req = ucast_instance_request(instance);
     let sent = socket
         .send_to(&req, (&host[..], BROWSER_PORT))
-        .map_err(|e| format!("SQL Browser UDP send to {host}:{BROWSER_PORT}: {e}"))?;
+        .map_err(io(format!("SQL Browser UDP send to {host}:{BROWSER_PORT}")))?;
     let _ = sent;
     let mut buf = [0u8; 4096];
-    let len = socket
-        .recv(&mut buf)
-        .map_err(|e| format!("SQL Browser UDP recv from {host}:{BROWSER_PORT}: {e}"))?;
+    let len = socket.recv(&mut buf).map_err(io(format!(
+        "SQL Browser UDP recv from {host}:{BROWSER_PORT}"
+    )))?;
     parse_browser_tcp_port(&buf[..len]).ok_or_else(|| {
-        format!(
-            "SQL Browser did not return a TCP port for instance {instance:?} on {host:?} \
+        Error::Conversion(
+            format!(
+                "SQL Browser did not return a TCP port for instance {instance:?} on {host:?} \
              (UDP {BROWSER_PORT}). Use an explicit port in the URL (without ?instance=), e.g. \
              mssql://user:pass@{host}:PORT/dbname"
+            )
+            .into(),
         )
     })
 }

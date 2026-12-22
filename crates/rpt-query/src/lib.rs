@@ -104,6 +104,21 @@ pub struct SqlQuery {
     /// which is the answer to "why is this slow / why did it read a million rows". Carried here so a
     /// caller can report it without the user knowing to re-run under `-v`.
     pub not_pushed: Vec<String>,
+    /// An equivalent form of [`sql`](Self::sql) that sends each distinct binary value only once.
+    /// Built only for [`Dialect::Mssql`] queries that select a binary column.
+    pub binary_split: Option<BinarySplit>,
+}
+
+/// A batch that returns the rows of a [`SqlQuery`] with every binary value replaced by its SHA-256
+/// hash, plus the distinct `(hash, bytes)` pairs needed to put the values back. A join repeats a
+/// blob (a signature, a logo) on every row it multiplies, so this avoids sending it once per row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BinarySplit {
+    /// The batch. Result set 0 is the main query (same columns, order and `FROM`/`WHERE`); result
+    /// set `k + 1` holds the `(hash, bytes)` pairs of the column at `columns[k]`.
+    pub sql: String,
+    /// Positions, in [`SqlQuery::columns`], of the columns whose value is sent as a hash.
+    pub columns: Vec<usize>,
 }
 
 impl SqlQuery {
@@ -123,6 +138,9 @@ impl SqlQuery {
         let clean = sanitize_sql_comment(comment);
         if !clean.is_empty() {
             self.sql = format!("/* {clean} */ {}", self.sql);
+            if let Some(split) = &mut self.binary_split {
+                split.sql = format!("/* {clean} */ {}", split.sql);
+            }
         }
         self
     }
@@ -276,6 +294,24 @@ pub fn build_query_full(
     params: &[(String, Value)],
     dialect: Dialect,
 ) -> Result<SqlQuery, QueryError> {
+    build_query_typed(database, sql_exprs, &[], selection, params, dialect)
+}
+
+/// [`build_query_full`], told the declared types of the SQL Expression fields (by name). Only SQL
+/// Server uses them, and only the date and time ones: such a column has to be asked for in ISO form
+/// (see [`raw_select_item`]). Elsewhere, and for every other type, an expression is read as text.
+///
+/// # Errors
+///
+/// [`QueryError::NoTables`] if the report binds no database table.
+pub fn build_query_typed(
+    database: &Database,
+    sql_exprs: &[(String, String)],
+    expr_types: &[(String, FieldValueType)],
+    selection: Option<&str>,
+    params: &[(String, Value)],
+    dialect: Dialect,
+) -> Result<SqlQuery, QueryError> {
     if database.tables.is_empty() {
         return Err(QueryError::NoTables);
     }
@@ -301,7 +337,10 @@ pub fn build_query_full(
         columns.push(QueryColumn {
             alias: String::new(),
             field: name.clone(),
-            value_type: FieldValueType::String,
+            value_type: expr_types
+                .iter()
+                .find(|(n, t)| n == name && dialect == Dialect::Mssql && is_date_or_time(*t))
+                .map_or(FieldValueType::String, |(_, t)| *t),
             expr: Some(text.clone()),
         });
     }
@@ -337,15 +376,13 @@ pub fn build_query_full(
 
     // sea-query 0.32 has no MSSQL backend; the hand-rolled path emits T-SQL (bracket identifiers,
     // `CAST(... AS nvarchar(max))`, `1=1` for unconstrained joins).
+    let mut binary_split = None;
     let sql = if has_command || dialect == Dialect::Mssql {
-        build_sql_raw(
-            database,
-            &order,
-            &columns,
-            dialect,
-            where_sql.as_deref(),
-            params,
-        )
+        let from_where = raw_from_where(database, &order, dialect, where_sql.as_deref(), params);
+        if dialect == Dialect::Mssql {
+            binary_split = mssql_binary_split(&columns, &from_where);
+        }
+        format!("SELECT {} {from_where}", raw_select_list(&columns, dialect))
     } else {
         build_sql_seaquery(database, &order, &columns, dialect, where_sql.as_deref())
     };
@@ -354,6 +391,7 @@ pub fn build_query_full(
         sql,
         columns,
         not_pushed,
+        binary_split,
     })
 }
 
@@ -378,7 +416,12 @@ pub fn build_query_for_report(
 ) -> Result<SqlQuery, QueryError> {
     let used = used_database_fields(report);
     let pruned = prune_database(&report.database, &used);
-    build_query_full(&pruned, sql_exprs, selection, params, dialect)
+    let expr_types: Vec<(String, FieldValueType)> = report
+        .data_definition
+        .sql_expression_fields()
+        .map(|(f, _)| (f.name.clone(), f.value_type))
+        .collect();
+    build_query_typed(&pruned, sql_exprs, &expr_types, selection, params, dialect)
 }
 
 /// Whether a table is a Crystal SQL Command (author-written raw SQL), which is passed through
@@ -538,42 +581,101 @@ fn add_link_conditions(mut cond: Condition, link: &rpt_model::TableLink) -> Cond
     cond
 }
 
-/// Build the `SELECT` for a report that contains at least one command table, by hand (sea-query
-/// cannot wrap the author's raw SQL as a structured source). The command SQL is emitted verbatim as
-/// `(<command_text>) AS "alias"` by [`from_source`]; identifiers in the joins/casts are quoted per
+/// The select list of the hand-rolled path (command tables, and every SQL Server query).
+fn raw_select_list(columns: &[QueryColumn], dialect: Dialect) -> String {
+    if columns.is_empty() {
+        return "*".to_string();
+    }
+    columns
+        .iter()
+        .map(|c| raw_select_item(c, dialect))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// One column of [`raw_select_list`].
+fn raw_select_item(c: &QueryColumn, dialect: Dialect) -> String {
+    // SQL Server's default text form of a date ("Sep 30 2026 11:19AM") follows the server's
+    // language and is not readable back; style 126 is ISO 8601. It leaves a text column as it is.
+    let as_text = |expr: String| {
+        if dialect == Dialect::Mssql && is_date_or_time(c.value_type) {
+            format!("CONVERT(nvarchar(max), {expr}, 126)")
+        } else {
+            dialect.cast_text(&expr)
+        }
+    };
+    match &c.expr {
+        // A SQL Expression field: the raw fragment (verbatim, in parens) cast to text and aliased by
+        // its field name.
+        Some(e) => format!(
+            "{} AS {}",
+            as_text(format!("({e})")),
+            dialect.quote_ident(&c.field)
+        ),
+        // A binary (blob/bytea) column is selected raw so its bytes survive a text cast.
+        None if c.value_type.is_binary() => dialect.qualify(&c.alias, &c.field),
+        None => as_text(dialect.qualify(&c.alias, &c.field)),
+    }
+}
+
+/// Whether a declared type is a date, a time or both.
+fn is_date_or_time(t: FieldValueType) -> bool {
+    matches!(
+        t,
+        FieldValueType::Date | FieldValueType::Time | FieldValueType::DateTime
+    )
+}
+
+/// The [`BinarySplit`] of a SQL Server query, or `None` when it selects no binary column.
+/// `from_where` is the original query's text from `FROM` on, so both forms read the same rows.
+fn mssql_binary_split(columns: &[QueryColumn], from_where: &str) -> Option<BinarySplit> {
+    let dialect = Dialect::Mssql;
+    let mut positions = Vec::new();
+    let mut select = Vec::with_capacity(columns.len());
+    let mut lookups = Vec::new();
+    for (i, c) in columns.iter().enumerate() {
+        if c.expr.is_none() && c.value_type.is_binary() {
+            let bytes = format!(
+                "CAST({} AS varbinary(max))",
+                dialect.qualify(&c.alias, &c.field)
+            );
+            let hash = format!("HASHBYTES('SHA2_256', {bytes})");
+            lookups.push(format!("SELECT DISTINCT {hash}, {bytes} {from_where}"));
+            select.push(hash);
+            positions.push(i);
+        } else {
+            select.push(raw_select_item(c, dialect));
+        }
+    }
+    if positions.is_empty() {
+        return None;
+    }
+    // Newlines keep a trailing `--` comment in a command table from swallowing the next statement.
+    let mut sql = format!("SELECT {} {from_where}", select.join(", "));
+    for lookup in lookups {
+        sql.push_str(";\n");
+        sql.push_str(&lookup);
+    }
+    Some(BinarySplit {
+        sql,
+        columns: positions,
+    })
+}
+
+/// Everything from `FROM` on (joins and `WHERE`) built by hand (sea-query cannot wrap the author's
+/// raw SQL as a structured source). The command SQL is emitted verbatim as
+/// `(<command_text>) AS "alias"` by [`from_source`]; identifiers in the joins are quoted per
 /// `dialect` (backticks for MySQL, ANSI double quotes otherwise).
-fn build_sql_raw(
+fn raw_from_where(
     database: &Database,
     order: &JoinOrder,
-    columns: &[QueryColumn],
     dialect: Dialect,
     where_sql: Option<&str>,
     params: &[(String, Value)],
 ) -> String {
     let tables = &database.tables;
-    let select = if columns.is_empty() {
-        "*".to_string()
-    } else {
-        columns
-            .iter()
-            .map(|c| match &c.expr {
-                // A SQL Expression field: the raw fragment (verbatim, in parens) cast to text and
-                // aliased by its field name.
-                Some(e) => format!(
-                    "{} AS {}",
-                    dialect.cast_text(&format!("({e})")),
-                    dialect.quote_ident(&c.field)
-                ),
-                // A binary (blob/bytea) column is selected raw so its bytes survive a text cast.
-                None if c.value_type.is_binary() => dialect.qualify(&c.alias, &c.field),
-                None => dialect.cast_text(&dialect.qualify(&c.alias, &c.field)),
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-
     let mut sql = format!(
-        "SELECT {select} FROM {}",
+        "FROM {}",
         from_source(&tables[order.placed[0]], dialect, params)
     );
     for step in &order.steps {
@@ -856,6 +958,7 @@ mod tests {
     fn with_comment_prepends_a_block_comment() {
         let q = SqlQuery {
             not_pushed: Vec::new(),
+            binary_split: None,
             sql: "SELECT 1".into(),
             columns: vec![],
         };
@@ -870,6 +973,7 @@ mod tests {
     fn with_comment_sanitizes_delimiters_and_newlines() {
         let q = SqlQuery {
             not_pushed: Vec::new(),
+            binary_split: None,
             sql: "SELECT 1".into(),
             columns: vec![],
         };
@@ -885,6 +989,7 @@ mod tests {
     fn with_comment_empty_is_noop() {
         let q = SqlQuery {
             not_pushed: Vec::new(),
+            binary_split: None,
             sql: "SELECT 1".into(),
             columns: vec![],
         };
@@ -1515,5 +1620,150 @@ mod tests {
         );
         assert!(sql.starts_with("LEFT JOIN"), "{sql}");
         assert!(sql.contains(r#""a"."k" >= "b"."k""#), "{sql}");
+    }
+
+    /// `samples` left-joined to `signers`, with the named columns declared binary.
+    fn blob_db(binary: &[&str]) -> Database {
+        let table = |name: &str, fields: &[&str]| Table {
+            name: name.into(),
+            alias: name.into(),
+            data_fields: fields
+                .iter()
+                .map(|f| rpt_model::DbFieldDef {
+                    name: (*f).into(),
+                    value_type: if binary.contains(f) {
+                        FieldValueType::Blob
+                    } else {
+                        FieldValueType::String
+                    },
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        Database {
+            tables: vec![
+                table("samples", &["id", "photo"]),
+                table("signers", &["id", "signature"]),
+            ],
+            links: vec![rpt_model::TableLink {
+                join_kind: TableJoinKind::LeftOuter,
+                operator: TableLinkOperator::Equal,
+                source_table_alias: "samples".into(),
+                target_table_alias: "signers".into(),
+                source_fields: vec!["id".into()],
+                target_fields: vec!["id".into()],
+            }],
+        }
+    }
+
+    const BLOB_FROM: &str = "FROM [samples] AS [samples] LEFT JOIN [signers] AS [signers] \
+                             ON [samples].[id] = [signers].[id]";
+
+    #[test]
+    fn mssql_without_binary_columns_has_no_split() {
+        let q = build_query_in(&blob_db(&[]), Dialect::Mssql).unwrap();
+        assert!(q.binary_split.is_none());
+    }
+
+    fn dated_database() -> Database {
+        let field = |name: &str, value_type| rpt_model::DbFieldDef {
+            name: name.into(),
+            value_type,
+            ..Default::default()
+        };
+        Database {
+            tables: vec![Table {
+                name: "t".into(),
+                alias: "t".into(),
+                data_fields: vec![
+                    field("d", FieldValueType::Date),
+                    field("h", FieldValueType::Time),
+                    field("dh", FieldValueType::DateTime),
+                    field("n", FieldValueType::Number),
+                    field("s", FieldValueType::String),
+                    field("sign", FieldValueType::Blob),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mssql_asks_for_date_columns_in_iso_in_both_forms() {
+        let exprs = [
+            ("when".to_string(), "GETDATE()".to_string()),
+            ("label".to_string(), "'x'".to_string()),
+        ];
+        let types = [("when".to_string(), FieldValueType::DateTime)];
+        let q = build_query_typed(&dated_database(), &exprs, &types, None, &[], Dialect::Mssql)
+            .unwrap();
+        let split = q.binary_split.as_ref().expect("a blob is selected");
+        for sql in [&q.sql, &split.sql] {
+            for column in ["[t].[d]", "[t].[h]", "[t].[dh]", "(GETDATE())"] {
+                let iso = format!("CONVERT(nvarchar(max), {column}, 126)");
+                assert!(sql.contains(&iso), "{iso} missing from {sql}");
+            }
+            for other in ["[t].[n]", "[t].[s]", "('x')"] {
+                let cast = format!("CAST({other} AS nvarchar(max))");
+                assert!(sql.contains(&cast), "{cast} missing from {sql}");
+            }
+        }
+        assert_eq!(q.columns[6].value_type, FieldValueType::DateTime);
+        assert_eq!(q.columns[7].value_type, FieldValueType::String);
+    }
+
+    #[test]
+    fn only_mssql_changes_how_dates_are_asked_for() {
+        let exprs = [("when".to_string(), "now()".to_string())];
+        let types = [("when".to_string(), FieldValueType::DateTime)];
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let typed =
+                build_query_typed(&dated_database(), &exprs, &types, None, &[], dialect).unwrap();
+            let plain = build_query_full(&dated_database(), &exprs, None, &[], dialect).unwrap();
+            assert_eq!(typed, plain);
+            assert!(!typed.sql.contains("CONVERT"));
+        }
+    }
+
+    #[test]
+    fn mssql_binary_split_hashes_each_blob_over_the_same_from_where() {
+        let q = build_query_full(
+            &blob_db(&["photo", "signature"]),
+            &[],
+            Some("{samples.id} = '7'"),
+            &[],
+            Dialect::Mssql,
+        )
+        .unwrap()
+        .with_comment("c");
+        let split = q.binary_split.unwrap();
+        assert_eq!(split.columns, vec![1, 3]);
+
+        let tail = q.sql.split_once(" FROM ").unwrap().1;
+        assert!(format!("FROM {tail}").starts_with(BLOB_FROM), "{tail}");
+        assert!(tail.contains(" WHERE "), "{tail}");
+        let photo = "CAST([samples].[photo] AS varbinary(max))";
+        let sign = "CAST([signers].[signature] AS varbinary(max))";
+        let expected = format!(
+            "/* c */ SELECT CAST([samples].[id] AS nvarchar(max)), HASHBYTES('SHA2_256', {photo}), \
+             CAST([signers].[id] AS nvarchar(max)), HASHBYTES('SHA2_256', {sign}) FROM {tail};\n\
+             SELECT DISTINCT HASHBYTES('SHA2_256', {photo}), {photo} FROM {tail};\n\
+             SELECT DISTINCT HASHBYTES('SHA2_256', {sign}), {sign} FROM {tail}"
+        );
+        assert_eq!(split.sql, expected);
+        // The fallback query still selects the columns raw.
+        assert!(q.sql.contains("[samples].[photo], "), "{}", q.sql);
+        assert!(!q.sql.contains("HASHBYTES"), "{}", q.sql);
+    }
+
+    #[test]
+    fn other_dialects_never_split() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let q = build_query_in(&blob_db(&["photo"]), dialect).unwrap();
+            assert!(q.binary_split.is_none());
+            assert!(!q.sql.contains("HASHBYTES"));
+        }
     }
 }

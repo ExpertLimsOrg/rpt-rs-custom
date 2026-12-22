@@ -29,6 +29,14 @@ fn subreport_renders_nested_content_into_its_box() {
     so.subreport_name = "Sub".into();
     sub_obj.kind = ReportObjectKind::Subreport(so);
 
+    // A subreport stores its own page margins; they must not move its content inside the box.
+    nested.print_options.margins = rpt_model::PageMargins {
+        left: Twips(360),
+        top: Twips(360),
+        right: Twips(360),
+        bottom: Twips(360),
+    };
+
     let mut main = Report::default();
     main.report_definition.areas = vec![area(
         AreaSectionKind::ReportHeader,
@@ -827,4 +835,72 @@ fn consecutive_group_header_sections_stack_vertically() {
         "second group-header band must start below the first (got MARK_A top={a_top}, SUBMARK top={b_top}, expected >= {})",
         a_top + BAND_A_H
     );
+}
+
+/// A link whose main side is a report parameter (`?Flag`) hands its value to the subreport
+/// parameter, although no row column is called that.
+#[test]
+fn a_parameter_to_parameter_link_hands_the_value_to_the_subreport() {
+    use rpt_formula::eval::Value;
+    use rpt_model::{Subreport, SubreportLink, SubreportObject};
+
+    let mut nested = Report::default();
+    let mut det = section(
+        AreaSectionKind::Detail,
+        "SubDet",
+        200,
+        vec![text_object("Lbl", "SUBMARK", 0)],
+    );
+    // Shown only when the flag arrives and is true: unbound, the condition fails and hides nothing.
+    det.condition_formulas = vec![(
+        "Section_Visibility".to_string(),
+        "not {?Pm-?Flag}".to_string(),
+    )];
+    nested.report_definition.areas = vec![area(AreaSectionKind::Detail, vec![det])];
+    nested.saved_data = Some(saved_data(&[("sr.id", FieldValueType::Number)], &[&["1"]]));
+
+    let mut so = SubreportObject::default();
+    so.subreport_name = "Child".into();
+    so.links = vec![SubreportLink {
+        main_report_field: "?Flag".into(),
+        linked_parameter: Some("Pm-?Flag".into()),
+        subreport_field: String::new(),
+    }];
+    let mut sub_obj = ReportObject::default();
+    sub_obj.name = "SubObj".into();
+    sub_obj.bounds = Rect {
+        left: Twips(0),
+        top: Twips(0),
+        width: Twips(6000),
+        height: Twips(400),
+    };
+    sub_obj.kind = ReportObjectKind::Subreport(so);
+
+    let mut report = Report::default();
+    report.report_definition.areas = vec![area(
+        AreaSectionKind::ReportHeader,
+        vec![section(
+            AreaSectionKind::ReportHeader,
+            "RH",
+            500,
+            vec![sub_obj],
+        )],
+    )];
+    let mut sr = Subreport::default();
+    sr.name = "Child".into();
+    sr.report = Box::new(nested);
+    report.subreports = vec![sr];
+
+    let main_saved = saved_data(&[("t.x", FieldValueType::Number)], &[&["1"]]);
+    let formulas = rpt_data::compile_formulas(&report.data_definition);
+    for flag in [true, false] {
+        let mut ds = build_dataset(&SavedDataSource::new(&main_saved), &report.data_definition);
+        ds.params = [("flag".to_string(), Value::Bool(flag))].into();
+        let shown = layout(&report, &ds, &formulas)
+            .pages
+            .iter()
+            .flat_map(|p| &p.ops)
+            .any(|op| matches!(op, DrawOp::Text(t) if t.text == "SUBMARK"));
+        assert_eq!(shown, flag);
+    }
 }
